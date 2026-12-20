@@ -15,6 +15,7 @@ from data.splits import make_in_distribution_splits
 from data.timesensitive import build_timesensitive_set
 from embed.encode import EmbeddingEncoder, HashTfidfEncoder
 from eval.energy import EnergyTracker
+from eval.metrics import compute_frontier_gap_bootstrap, compute_matched_error_frontier
 from models.config import PolicyConfig, TimeSensitivityConfig, compute_fingerprint, load_config, snapshot_config
 from verifier.rule_baseline import RuleBaselineVerifier
 
@@ -86,6 +87,9 @@ def run_stream_evaluation(
     ]
 
     results: dict[str, dict[str, Any]] = {}
+    stream_frontiers: dict[str, dict[str, Any]] = {}
+    stream_raw_scores: dict[str, list[float]] = {}
+    stream_raw_y: list[int] = []
     with EnergyTracker(
         project_name="p12-run-stream",
         n_requests=eff_n * len(configs),
@@ -101,6 +105,23 @@ def run_stream_evaluation(
             )
             out = sim.run(stream, log_path=out_dir / f"stream_{name}.jsonl", use_faiss=True)
             results[name] = out["summary"]
+            recs = out["records"]
+            ys = [int(r["gold_label"]) for r in recs]
+            scores = [float(r["decision_score"]) for r in recs]
+            if not stream_raw_y:
+                stream_raw_y = ys
+            stream_raw_scores[name] = scores
+            stream_frontiers[name] = compute_matched_error_frontier(ys, scores)
+
+        stream_frontier_gaps: dict[str, Any] = {}
+        if "sim_only_no_ttl" in stream_raw_scores and stream_raw_y:
+            sta_s = stream_raw_scores["sim_only_no_ttl"]
+            for name, sys_s in stream_raw_scores.items():
+                if name == "sim_only_no_ttl":
+                    continue
+                stream_frontier_gaps[name] = compute_frontier_gap_bootstrap(
+                    stream_raw_y, sys_s, sta_s, n_resamples=200, seed=seed
+                )
 
         # Dedicated D2 time-sensitive stale-hit comparison
         ts_items = build_timesensitive_set(enabled=cfg.time_sensitivity.enabled)
@@ -134,6 +155,8 @@ def run_stream_evaluation(
         "config_snapshot": cfg_snap,
         "offline_smoke": offline_smoke,
         "stream_systems": results,
+        "stream_frontiers": stream_frontiers,
+        "stream_frontier_gap_vs_sim_only": stream_frontier_gaps,
         "timesensitive_d2": ts_summary,
         "energy": energy.report,
     }

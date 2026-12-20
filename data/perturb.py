@@ -303,18 +303,96 @@ _ANT_SWAPS = {
     "add": "remove",
     "maximum": "minimum",
     "before": "after",
+    "buy": "sell",
+    "high": "low",
+    "good": "bad",
+    "best": "worst",
+    "more": "less",
+    "win": "lose",
+    "gain": "lose",
+    "fast": "slow",
+    "legal": "illegal",
+    "safe": "unsafe",
+    "possible": "impossible",
+    "true": "false",
+}
+_DATE_SWAPS = {
+    "2016": "2020",
+    "2015": "2019",
+    "2014": "2018",
+    "2017": "2021",
+    "2018": "2022",
+    "2019": "2023",
+    "2020": "2024",
+    "2021": "2024",
+    "2022": "2025",
+    "january": "july",
+    "february": "august",
+    "march": "september",
+    "april": "october",
+    "may": "november",
+    "june": "december",
+    "monday": "friday",
+    "sunday": "wednesday",
+    "today": "yesterday",
+    "tomorrow": "last week",
+}
+_ENTITY_SWAPS = {
+    "Python": "Java",
+    "Java": "Python",
+    "India": "China",
+    "USA": "Canada",
+    "US": "UK",
+    "America": "Europe",
+    "Google": "Microsoft",
+    "Apple": "Samsung",
+    "Facebook": "Twitter",
+    "Android": "iOS",
+    "Windows": "Linux",
+    "Mac": "Linux",
+    "Bitcoin": "Ethereum",
+    "Donald Trump": "Barack Obama",
+    "Clinton": "Obama",
+    "London": "Paris",
+    "New York": "Chicago",
+    "SQL": "NoSQL",
+    "AWS": "Azure",
+    "React": "Angular",
+}
+_DIGIT_TO_WORD = {
+    "1": "one",
+    "2": "two",
+    "3": "three",
+    "4": "four",
+    "5": "five",
+    "6": "six",
+    "7": "seven",
+    "8": "eight",
+    "9": "nine",
+    "10": "ten",
+}
+_EQ_DOUBLE_NEG_SWAPS = {
+    "safe": "not unsafe",
+    "good": "not bad",
+    "legal": "not illegal",
+    "possible": "not impossible",
+    "valid": "not invalid",
+    "helpful": "not unhelpful",
+    "reliable": "not unreliable",
+    "effective": "not ineffective",
 }
 
 
 def perturb_external_prompt(prompt: str, source_question_id: str) -> list[PromptPair]:
-    """Generate applicable hard-negative perturbations from an external prompt."""
+    """Generate applicable hard-negative & equivalence-preserving perturbations from a real prompt."""
     out: list[PromptPair] = []
     text = prompt.strip()
     if not text:
         return out
+    low = text.lower()
 
-    # 1. Negation
-    if " not " not in text.lower():
+    # 1. Negation (label=0)
+    if " not " not in low and " never " not in low:
         m = _NEG_INSERT.search(text)
         if m:
             pos = m.end()
@@ -328,31 +406,51 @@ def perturb_external_prompt(prompt: str, source_question_id: str) -> list[Prompt
                     source="perturb",
                     family="negation",
                     source_question_id=source_question_id,
-                    metadata={"generator": "dynamic_v1"},
+                    metadata={"generator": "dynamic_v2"},
                 )
             )
 
-    # 2. Numeric change
+    # 2. Numeric change (label=0)
     m_num = _NUM_FIND.search(text)
     if m_num:
         val = int(m_num.group(1))
-        new_val = val + 1 if val < 10 else val * 2
-        changed = text[: m_num.start()] + str(new_val) + text[m_num.end() :]
-        out.append(
-            PromptPair(
-                pair_id=f"dyn_num_{source_question_id}",
-                prompt_a=text,
-                prompt_b=changed,
-                label=0,
-                source="perturb",
-                family="numeric",
-                source_question_id=source_question_id,
-                metadata={"generator": "dynamic_v1"},
+        if not (1900 <= val <= 2030):
+            new_val = val + 1 if val < 10 else val * 2
+            changed = text[: m_num.start()] + str(new_val) + text[m_num.end() :]
+            out.append(
+                PromptPair(
+                    pair_id=f"dyn_num_{source_question_id}",
+                    prompt_a=text,
+                    prompt_b=changed,
+                    label=0,
+                    source="perturb",
+                    family="numeric",
+                    source_question_id=source_question_id,
+                    metadata={"generator": "dynamic_v2"},
+                )
             )
-        )
 
-    # 3. Unit change
-    low = text.lower()
+    # 3. Date / time change (label=0)
+    for src_d, dst_d in _DATE_SWAPS.items():
+        pat = re.compile(rf"\b{re.escape(src_d)}\b", re.I)
+        if pat.search(text):
+            changed = pat.sub(dst_d, text, count=1)
+            if changed != text:
+                out.append(
+                    PromptPair(
+                        pair_id=f"dyn_dt_{source_question_id}",
+                        prompt_a=text,
+                        prompt_b=changed,
+                        label=0,
+                        source="perturb",
+                        family="date_time",
+                        source_question_id=source_question_id,
+                        metadata={"generator": "dynamic_v2"},
+                    )
+                )
+                break
+
+    # 4. Unit change (label=0)
     for src_u, dst_u in _UNIT_SWAPS.items():
         pat = re.compile(rf"\b{re.escape(src_u)}\b", re.I)
         if pat.search(low):
@@ -367,12 +465,32 @@ def perturb_external_prompt(prompt: str, source_question_id: str) -> list[Prompt
                         source="perturb",
                         family="unit",
                         source_question_id=source_question_id,
-                        metadata={"generator": "dynamic_v1"},
+                        metadata={"generator": "dynamic_v2"},
                     )
                 )
                 break
 
-    # 4. Quantifier swap
+    # 5. Entity swap (label=0)
+    for src_e, dst_e in _ENTITY_SWAPS.items():
+        pat = re.compile(rf"\b{re.escape(src_e)}\b")
+        if pat.search(text):
+            changed = pat.sub(dst_e, text, count=1)
+            if changed != text:
+                out.append(
+                    PromptPair(
+                        pair_id=f"dyn_ent_{source_question_id}",
+                        prompt_a=text,
+                        prompt_b=changed,
+                        label=0,
+                        source="perturb",
+                        family="entity_swap",
+                        source_question_id=source_question_id,
+                        metadata={"generator": "dynamic_v2"},
+                    )
+                )
+                break
+
+    # 6. Quantifier swap (label=0)
     for src_q, dst_q in _QUANT_SWAPS.items():
         pat = re.compile(rf"\b{re.escape(src_q)}\b", re.I)
         if pat.search(low):
@@ -387,12 +505,12 @@ def perturb_external_prompt(prompt: str, source_question_id: str) -> list[Prompt
                         source="perturb",
                         family="quantifier",
                         source_question_id=source_question_id,
-                        metadata={"generator": "dynamic_v1"},
+                        metadata={"generator": "dynamic_v2"},
                     )
                 )
                 break
 
-    # 5. Antonym swap
+    # 7. Antonym swap (label=0)
     for src_a, dst_a in _ANT_SWAPS.items():
         pat = re.compile(rf"\b{re.escape(src_a)}\b", re.I)
         if pat.search(low):
@@ -407,9 +525,103 @@ def perturb_external_prompt(prompt: str, source_question_id: str) -> list[Prompt
                         source="perturb",
                         family="antonym",
                         source_question_id=source_question_id,
-                        metadata={"generator": "dynamic_v1"},
+                        metadata={"generator": "dynamic_v2"},
                     )
                 )
                 break
 
+    # 8. Equivalence-preserving digit -> word (label=1)
+    for dig, wrd in _DIGIT_TO_WORD.items():
+        pat = re.compile(rf"(?<!\d){re.escape(dig)}(?!\d)")
+        if pat.search(text):
+            changed = pat.sub(wrd, text, count=1)
+            if changed != text:
+                out.append(
+                    PromptPair(
+                        pair_id=f"dyn_eqnum_{source_question_id}",
+                        prompt_a=text,
+                        prompt_b=changed,
+                        label=1,
+                        source="perturb",
+                        family="eq_number_word",
+                        source_question_id=source_question_id,
+                        metadata={"generator": "dynamic_v2"},
+                    )
+                )
+                break
+
+    # 9. Equivalence-preserving clause reorder (label=1)
+    if "," in text:
+        parts = [pt.strip() for pt in text.split(",", 1)]
+        if len(parts) == 2 and 3 <= len(parts[0].split()) <= 8 and 3 <= len(parts[1].split()) <= 16:
+            tail = parts[1].rstrip("?.!")
+            punct = parts[1][-1] if parts[1][-1] in "?.!" else ""
+            reordered = f"{tail[0].upper() + tail[1:]} — {parts[0][0].lower() + parts[0][1:]}{punct}"
+            if reordered != text:
+                out.append(
+                    PromptPair(
+                        pair_id=f"dyn_eqwo_{source_question_id}",
+                        prompt_a=text,
+                        prompt_b=reordered,
+                        label=1,
+                        source="perturb",
+                        family="eq_word_order",
+                        source_question_id=source_question_id,
+                        metadata={"generator": "dynamic_v2"},
+                    )
+                )
+
+    # 10. Equivalence-preserving double negation (label=1)
+    if " not " not in low:
+        for src_w, dst_w in _EQ_DOUBLE_NEG_SWAPS.items():
+            pat = re.compile(rf"\b{re.escape(src_w)}\b", re.I)
+            if pat.search(low):
+                changed = pat.sub(dst_w, text, count=1)
+                if changed != text:
+                    out.append(
+                        PromptPair(
+                            pair_id=f"dyn_eqdn_{source_question_id}",
+                            prompt_a=text,
+                            prompt_b=changed,
+                            label=1,
+                            source="perturb",
+                            family="eq_double_neg",
+                            source_question_id=source_question_id,
+                            metadata={"generator": "dynamic_v2"},
+                        )
+                    )
+                    break
+
+    return out
+
+
+def generate_perturbations_from_corpus(
+    corpus_pairs: list[PromptPair],
+    *,
+    target_per_family: int = 400,
+    seed: int = 42,
+) -> list[PromptPair]:
+    """Derive balanced hard-negative & equivalence-preserving perturbations from QQP/PAWS prompts.
+
+    Every derived pair keeps its parent prompt's `source_question_id` so Union-Find
+    always places the source prompt and all its perturbations in the SAME split.
+    """
+    rng = random.Random(seed)
+    seen_texts: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    for p in corpus_pairs:
+        norm = re.sub(r"\s+", " ", p.prompt_a.strip().lower())
+        if norm not in seen_texts:
+            seen_texts.add(norm)
+            candidates.append((p.prompt_a, p.source_question_id))
+    rng.shuffle(candidates)
+
+    counts: dict[str, int] = {}
+    out: list[PromptPair] = []
+    for text, src_id in candidates:
+        for pert in perturb_external_prompt(text, src_id):
+            c = counts.get(pert.family, 0)
+            if c < target_per_family:
+                out.append(pert)
+                counts[pert.family] = c + 1
     return out

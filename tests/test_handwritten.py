@@ -21,18 +21,28 @@ def test_handwritten_file_valid_and_has_200_plus_pairs() -> None:
     assert any(p.label == 1 for p in pairs)
 
 
-def test_blind_audit_sheet_hides_draft_labels_and_family(tmp_path) -> None:
+def test_blind_audit_sheet_hides_draft_labels_and_includes_public_sample(tmp_path) -> None:
+    from data import PromptPair
+
     pairs = load_handwritten_pairs()
+    public_pairs = [
+        PromptPair(f"qqp_{i}", f"Pub Q1 {i}", f"Pub Q2 {i}", i % 2, "qqp", "qqp_paraphrase" if i % 2 else "qqp_negative", f"s_{i}")
+        for i in range(120)
+    ]
     out_csv = tmp_path / "blind.csv"
-    export_blind_audit_sheet(pairs, out_csv, sample_size=40, seed=42)
+    export_blind_audit_sheet(
+        pairs, out_csv, sample_size=40, public_pairs=public_pairs, public_sample_size=100, seed=42
+    )
 
     with out_csv.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         assert tuple(reader.fieldnames or ()) == BLIND_AUDIT_COLUMNS
         assert "label" not in (reader.fieldnames or [])
         assert "family" not in (reader.fieldnames or [])
+        assert "source" not in (reader.fieldnames or [])
         rows = list(reader)
-        assert len(rows) == 40
+        assert len(rows) == 140
+        assert sum(1 for r in rows if r["pair_id"].startswith("qqp_")) == 100
         assert all(r["annotator_label"] == "" for r in rows)
 
 

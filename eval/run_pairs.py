@@ -1,25 +1,27 @@
-"""Resumable 3-seed pairwise evaluation runner across ALL named semantic-cache systems.
+"""Resumable 3-seed pairwise evaluation runner across ALL 10 named semantic-cache systems.
 
 Named systems (ALL_SYSTEMS):
-  1. no_cache
-  2. sim_ots                  (GPTCache-style off-the-shelf embedding)
-  3. sim_ft                   (LangCache-style contrastive fine-tuned embedding)
-  4. rule_verified            (rule-based guard + similarity cache)
-  5. nli_verified             (NLI bidirectional entailment + similarity cache)
-  6. llm_judge_verified       (blocking LLM judge via Groq + similarity cache)
-  7. cross_encoder_verified   (cross-encoder + similarity cache)
-  8. bi_encoder_borderline    (MY two-stage verifier, borderline band only)
-  9. bi_encoder_verify_all    (MY two-stage verifier, verify every candidate >= t_low)
+  1.  no_cache
+  2.  sim_ots                 (GPTCache-style off-the-shelf embedding)
+  3.  sim_ft                  (LangCache-style contrastive fine-tuned embedding)
+  4.  rule_verified           (rule-based guard + similarity cache)
+  5.  nli_verified            (NLI bidirectional entailment + similarity cache)
+  6.  llm_judge_verified      (blocking LLM judge via Groq + similarity cache)
+  7.  cross_encoder_ots       (ms-marco-MiniLM cross-encoder off-the-shelf)
+  8.  cross_encoder_ft        (ms-marco-MiniLM cross-encoder fine-tuned on train)
+  9.  bi_encoder_borderline   (MY two-stage verifier, borderline band only)
+  10. bi_encoder_verify_all   (MY two-stage verifier, verify every candidate >= t_low)
 
 Pre-experiment guarantees (docs/PROTOCOL.md):
-  - Supports public benchmarks via `--qqp-path`, `--paws-path`, `--stsb-path`, `--use-hf`.
-  - Runs 3 seeds `(42, 1337, 2026)` and reports BOTH:
-      * `across_seeds`    : mean, std, 95% Student-t CI (`ci_type="across_seeds_t_interval"`)
-      * `pooled_over_pairs`: Wilson 95% CI over pooled `(tp, fp, fn, tn)` (`ci_type="pooled_pairs_wilson_95"`)
-  - Thresholds selected strictly on DEV by fixed FP-budget rule (`eval.tune`).
-  - Fails loudly (`UncommittedGitError`) on any real (non `--dry-run`) run when git is uncommitted.
-  - Records `docs/PROTOCOL.md` SHA-256 (`protocol_sha256`) in every config snapshot & checkpoint.
-  - Resumable per seed, per LOFO fold, and per ablation via deterministic `job_fingerprint`.
+  - Supports scaled datasets (`--scaled`: >=10k train / >=2k dev / >=2k test from QQP+PAWS+perturbations)
+    and explicit benchmark flags (`--qqp-path`, `--paws-path`, `--stsb-path`, `--use-hf`).
+  - Uniform DEV threshold tuning with NO hard-coded defaults: infeasible FP budgets choose
+    the strictest achievable threshold (lowest FPR, then highest TPR) and set `budget_infeasible=True`.
+  - Primary metric: matched-error-rate frontier (`@1%`, `@2%`, `@5%` FPR) + paired bootstrap
+    95% CIs for the gap vs. the static-threshold frontier (`sim_ots`).
+  - Refuses to report per-family rates when `n < min_family_n` (default 50).
+  - Runs 3 seeds `(42, 1337, 2026)` reporting BOTH `across_seeds_t_interval` AND `pooled_pairs_wilson_95`.
+  - Fails loudly (`UncommittedGitError`) on non-`--dry-run` runs when `git_hash == "uncommitted"`.
 """
 
 from __future__ import annotations
@@ -37,14 +39,23 @@ from data.handwritten import DEFAULT_HANDWRITTEN_PATH, load_handwritten_pairs
 from data.paws_loader import load_paws, load_paws_from_hf
 from data.perturb import generate_perturbation_pairs
 from data.qqp_loader import load_qqp, load_qqp_from_hf
-from data.splits import assert_no_leakage, make_all_lofo_splits, make_in_distribution_splits
+from data.splits import (
+    assert_no_leakage,
+    build_scaled_dataset,
+    make_all_lofo_splits,
+    make_in_distribution_splits,
+    split_counts_report,
+)
 from data.stsb_loader import load_stsb, load_stsb_from_hf
 from embed.encode import EmbeddingEncoder, HashTfidfEncoder, get_device
 from eval.energy import EnergyTracker
 from eval.metrics import (
+    DEFAULT_MIN_FAMILY_N,
     compute_binary_cache_metrics,
     compute_fp_vs_hit_curve,
+    compute_frontier_gap_bootstrap,
     compute_generalization_gap,
+    compute_matched_error_frontier,
     hit_rate_at_fp_budget,
 )
 from eval.stats import mcnemar_test, seed_mean_ci, wilson_ci
@@ -67,7 +78,8 @@ ALL_SYSTEMS: tuple[str, ...] = (
     "rule_verified",
     "nli_verified",
     "llm_judge_verified",
-    "cross_encoder_verified",
+    "cross_encoder_ots",
+    "cross_encoder_ft",
     "bi_encoder_borderline",
     "bi_encoder_verify_all",
 )
@@ -79,6 +91,7 @@ DEFAULT_LLM_COST_PER_CALL = 0.00025
 def _load_all_datasets(
     *,
     seed: int,
+    scaled: bool = False,
     qqp_path: str | Path | None = None,
     paws_path: str | Path | None = None,
     stsb_path: str | Path | None = None,
@@ -87,7 +100,16 @@ def _load_all_datasets(
     include_perturb: bool = True,
 ) -> tuple[list[PromptPair], list[str]]:
     """Combine controlled perturbation pairs with optional public benchmark datasets."""
-    pairs: list[PromptPair] = []
+    if scaled:
+        pairs, _, _ = build_scaled_dataset(
+            qqp_path=str(qqp_path) if qqp_path else None,
+            paws_path=str(paws_path) if paws_path else None,
+            use_hf=use_hf or not (qqp_path and paws_path),
+            seed=seed,
+        )
+        return pairs, ["scaled(qqp+paws+perturb)"]
+
+    pairs = []
     sources: list[str] = []
 
     if include_perturb:
@@ -98,14 +120,14 @@ def _load_all_datasets(
         pairs.extend(load_qqp(qqp_path))
         sources.append(f"qqp:{qqp_path}")
     elif use_hf:
-        pairs.extend(load_qqp_from_hf(split="validation", max_rows=hf_max_rows))
+        pairs.extend(load_qqp_from_hf(split="train", max_rows=hf_max_rows))
         sources.append(f"qqp:hf(max_rows={hf_max_rows})")
 
     if paws_path:
         pairs.extend(load_paws(paws_path))
         sources.append(f"paws:{paws_path}")
     elif use_hf:
-        pairs.extend(load_paws_from_hf(split="validation", max_rows=hf_max_rows))
+        pairs.extend(load_paws_from_hf(split="train", max_rows=hf_max_rows))
         sources.append(f"paws:hf(max_rows={hf_max_rows})")
 
     if stsb_path:
@@ -127,11 +149,13 @@ def _eval_decision_system(
     *,
     t_low: float,
     t_high: float,
+    budget_infeasible: bool = False,
     v_scores: np.ndarray | None = None,
-    v_thr: float = 0.5,
+    v_thr: float = 0.0,
     mode: str = "borderline",
     v_latencies_ms: np.ndarray | None = None,
     device: str = "cpu",
+    min_family_n: int = DEFAULT_MIN_FAMILY_N,
     llm_cost_per_call: float = DEFAULT_LLM_COST_PER_CALL,
     judge_cost_usd: float = 0.0,
 ) -> dict[str, Any]:
@@ -157,7 +181,7 @@ def _eval_decision_system(
         elif mode == "verify_all":
             if sim < t_low:
                 preds[i] = 0
-                cont_scores[i] = sim * 0.1
+                cont_scores[i] = sim * 0.05
             else:
                 v_called[i] = 1
                 vs = float(v_scores[i])
@@ -168,10 +192,10 @@ def _eval_decision_system(
         else:  # borderline
             if sim < t_low:
                 preds[i] = 0
-                cont_scores[i] = sim * 0.1
+                cont_scores[i] = sim * 0.05
             elif sim >= t_high:
                 preds[i] = 1
-                cont_scores[i] = 0.99
+                cont_scores[i] = 1.0
             else:
                 v_called[i] = 1
                 vs = float(v_scores[i])
@@ -189,6 +213,7 @@ def _eval_decision_system(
         preds,
         cont_scores,
         families=fams,
+        min_family_n=min_family_n,
         latencies_ms=lats_ms,
         verifier_calls=v_called,
         device=device,
@@ -197,7 +222,6 @@ def _eval_decision_system(
         judge_cost_usd=judge_cost_usd,
     )
 
-    # Per-source breakdown (perturb vs qqp vs paws vs stsb)
     by_source: dict[str, dict[str, Any]] = {}
     for src in sorted(set(sources)):
         idx = [i for i, s in enumerate(sources) if s == src]
@@ -205,17 +229,28 @@ def _eval_decision_system(
             y[idx],
             preds[idx],
             cont_scores[idx],
+            min_family_n=min_family_n,
             device=device,
         )
 
+    frontier = compute_matched_error_frontier(y, cont_scores)
     metrics["name"] = name
     metrics["mode"] = mode
     metrics["by_source"] = by_source
-    metrics["thresholds"] = {"t_low": t_low, "t_high": t_high, "verifier_threshold": v_thr}
+    metrics["budget_infeasible"] = bool(budget_infeasible)
+    metrics["thresholds"] = {
+        "t_low": float(t_low),
+        "t_high": float(t_high),
+        "verifier_threshold": float(v_thr),
+        "budget_infeasible": bool(budget_infeasible),
+    }
     metrics["curve"] = compute_fp_vs_hit_curve(y, cont_scores)
-    metrics["hit_rate_at_1pct_fp"] = hit_rate_at_fp_budget(y, cont_scores, fp_budget=0.01)
-    metrics["hit_rate_at_5pct_fp"] = hit_rate_at_fp_budget(y, cont_scores, fp_budget=0.05)
+    metrics["matched_error_frontier"] = frontier
+    metrics["hit_rate_at_1pct_fp"] = frontier["at_budgets"]["at_1pct"]
+    metrics["hit_rate_at_2pct_fp"] = frontier["at_budgets"]["at_2pct"]
+    metrics["hit_rate_at_5pct_fp"] = frontier["at_budgets"]["at_5pct"]
     metrics["_correct_vec"] = (preds == y).astype(int).tolist()
+    metrics["_cont_scores"] = cont_scores.tolist()
 
     failures: list[dict[str, Any]] = []
     for i, p in enumerate(test_pairs):
@@ -251,18 +286,12 @@ def _offline_ft_cosines(
     *,
     seed: int = 42,
 ) -> np.ndarray:
-    """Tiny offline linear projection trained ONLY on train pairs for `--offline-smoke`.
-
-    Used strictly so `sim_ft` runs end-to-end without HF downloads during smoke tests.
-    Real runs use `embed.finetune_embedding.finetune_embedding_model`.
-    """
+    """Tiny offline linear projection trained ONLY on train pairs for `--offline-smoke`."""
     tr_vecs = encoder.encode([t for p in train_pairs for t in (p.prompt_a, p.prompt_b)])
     u_tr, v_tr = tr_vecs[0::2], tr_vecs[1::2]
     diff = np.abs(u_tr - v_tr)
     y_tr = np.array([float(p.label) for p in train_pairs], dtype=np.float32)
-    # Closed-form ridge regression mapping |u-v| -> target equivalence score (re-weighted metric).
-    lam = 1.0
-    reg = lam * np.eye(diff.shape[1], dtype=np.float32)
+    reg = np.eye(diff.shape[1], dtype=np.float32)
     w = np.linalg.solve(diff.T @ diff + reg, diff.T @ (1.0 - y_tr))
     scale = np.clip(1.0 + np.abs(w), 1.0, 5.0)
     scale = scale / np.mean(scale)
@@ -306,7 +335,6 @@ def _aggregate_across_seeds(per_seed_systems: dict[int, dict[str, dict[str, Any]
         if auprcs:
             across["auprc"] = seed_mean_ci(auprcs)
 
-        # Pooled-over-pairs Wilson 95% binomial intervals
         tp = sum(int(e["tp"]) for e in entries)
         fp = sum(int(e["fp"]) for e in entries)
         fn = sum(int(e["fn"]) for e in entries)
@@ -324,6 +352,7 @@ def _aggregate_across_seeds(per_seed_systems: dict[int, dict[str, dict[str, Any]
 
         aggregated[name] = {
             "seeds_included": [s for s in seeds if name in per_seed_systems[s]],
+            "any_budget_infeasible": any(bool(e.get("budget_infeasible")) for e in entries),
             "across_seeds": across,
             "pooled_over_pairs": {
                 "ci_type": "pooled_pairs_wilson_95",
@@ -343,7 +372,7 @@ def _aggregate_across_seeds(per_seed_systems: dict[int, dict[str, dict[str, Any]
 
 
 def _estimate_dry_run(
-    n_pairs: int,
+    split_counts: dict[str, Any],
     cfg_snap: dict[str, Any],
     *,
     selected_systems: list[str],
@@ -351,7 +380,8 @@ def _estimate_dry_run(
     sources: list[str],
     fp_budget: float,
 ) -> dict[str, Any]:
-    """Return full system list, datasets, seeds, protocol hash, and cost/time estimate."""
+    """Return full system list, split counts, seeds, protocol hash, and cost/time estimate."""
+    n_pairs = int(split_counts["test"]["total"])
     judge_in_tok, judge_out_tok = 160, 35
     judge_cost_per = (judge_in_tok * 0.05 + judge_out_tok * 0.08) / 1_000_000.0
     runs_judge = "llm_judge_verified" in selected_systems
@@ -361,6 +391,7 @@ def _estimate_dry_run(
         "systems": selected_systems,
         "seeds": list(seeds),
         "datasets": sources,
+        "split_counts": split_counts,
         "fp_budget_dev": fp_budget,
         "n_test_pairs_per_seed": n_pairs,
         "estimated_llm_judge_calls": (n_pairs * len(seeds)) if runs_judge else 0,
@@ -390,8 +421,9 @@ def _resolve_selected_systems(
 
     chosen = list(ALL_SYSTEMS)
     if offline_smoke:
-        # Transformer downloads skipped in --offline-smoke; llm_judge runs only if fake client injected.
-        chosen = [s for s in chosen if s not in {"nli_verified", "cross_encoder_verified"}]
+        chosen = [
+            s for s in chosen if s not in {"nli_verified", "cross_encoder_ots", "cross_encoder_ft"}
+        ]
         if not has_injected_groq_client:
             chosen = [s for s in chosen if s != "llm_judge_verified"]
     elif skip_llm_judge:
@@ -407,9 +439,11 @@ def run_pairs_evaluation(
     limit: int | None = None,
     seeds: tuple[int, ...] = DEFAULT_SEEDS,
     fp_budget: float = 0.05,
+    min_family_n: int = DEFAULT_MIN_FAMILY_N,
     include_lofo: bool = True,
     include_ablations: bool = True,
     resume: bool = True,
+    scaled: bool = False,
     qqp_path: str | Path | None = None,
     paws_path: str | Path | None = None,
     stsb_path: str | Path | None = None,
@@ -417,6 +451,7 @@ def run_pairs_evaluation(
     hf_max_rows: int = 1000,
     handwritten_path: str | Path = DEFAULT_HANDWRITTEN_PATH,
     ft_model_dir: str | Path | None = None,
+    ce_ft_model_dir: str | Path | None = None,
     systems: list[str] | None = None,
     skip_llm_judge: bool = False,
     groq_client: GroqClient | None = None,
@@ -435,6 +470,7 @@ def run_pairs_evaluation(
 
     base_pairs, sources = _load_all_datasets(
         seed=seeds[0],
+        scaled=scaled,
         qqp_path=qqp_path,
         paws_path=paws_path,
         stsb_path=stsb_path,
@@ -442,6 +478,7 @@ def run_pairs_evaluation(
         hf_max_rows=hf_max_rows,
     )
     split0 = make_in_distribution_splits(base_pairs, seed=seeds[0])
+    split0_counts = split_counts_report(split0)
     preview_test = split0.test[:limit] if limit else split0.test
 
     data_fp = compute_fingerprint([p.pair_id for p in base_pairs])
@@ -452,6 +489,7 @@ def run_pairs_evaluation(
             "seeds": list(seeds),
             "selected_systems": selected,
             "fp_budget": fp_budget,
+            "min_family_n": min_family_n,
             "offline_smoke": offline_smoke,
             "limit": limit,
             "include_lofo": include_lofo,
@@ -461,7 +499,6 @@ def run_pairs_evaluation(
         }
     )
 
-    # Req 3 & 4: fail loudly if git is uncommitted on ANY real (non-dry-run) run.
     cfg_snap = snapshot_config(
         cfg,
         extra={
@@ -470,13 +507,14 @@ def run_pairs_evaluation(
             "sources": sources,
             "offline_smoke": offline_smoke,
             "fp_budget": fp_budget,
+            "min_family_n": min_family_n,
         },
         require_committed=not dry_run,
     )
 
     if dry_run:
         return _estimate_dry_run(
-            len(preview_test),
+            split0_counts,
             cfg_snap,
             selected_systems=selected,
             seeds=seeds,
@@ -492,7 +530,6 @@ def run_pairs_evaluation(
         if existing.get("run_fingerprint") == run_fp:
             return existing
 
-    # Load frozen handwritten held-out set if present (never used for training or tuning!).
     hw_pairs: list[PromptPair] = []
     if Path(handwritten_path).exists():
         hw_pairs = load_handwritten_pairs(handwritten_path)
@@ -503,6 +540,7 @@ def run_pairs_evaluation(
 
     per_seed_systems: dict[int, dict[str, dict[str, Any]]] = {}
     per_seed_mcnemar: dict[str, dict[str, Any]] = {}
+    per_seed_frontier_gaps: dict[str, dict[str, Any]] = {}
     lofo_by_fold_seed: dict[str, dict[str, Any]] = {}
     ablation_by_name_seed: list[dict[str, Any]] = []
     hw_eval_by_seed: dict[str, dict[str, Any]] = {}
@@ -522,6 +560,7 @@ def run_pairs_evaluation(
                 if cached.get("seed_fingerprint") == seed_fp:
                     per_seed_systems[seed] = cached["systems"]
                     per_seed_mcnemar[str(seed)] = cached["mcnemar"]
+                    per_seed_frontier_gaps[str(seed)] = cached.get("frontier_gaps", {})
                     if cached.get("handwritten_eval"):
                         hw_eval_by_seed[str(seed)] = cached["handwritten_eval"]
                     continue
@@ -530,21 +569,40 @@ def run_pairs_evaluation(
             test_pairs = split.test[:limit] if limit else split.test
             dev_pairs = split.dev
             dev_y = [p.label for p in dev_pairs]
+            test_y = [p.label for p in test_pairs]
 
             dev_sims = _cosines(encoder, dev_pairs)
             test_sims = _cosines(encoder, test_pairs)
-            t_sim = tune_similarity_threshold(dev_y, dev_sims, split_name="dev", fp_budget=fp_budget)
+            t_sim_info = tune_similarity_threshold(
+                dev_y, dev_sims, split_name="dev", fp_budget=fp_budget
+            )
 
             sys_out: dict[str, dict[str, Any]] = {}
 
             if "no_cache" in selected:
                 sys_out["no_cache"] = _eval_decision_system(
-                    "no_cache", test_pairs, test_sims, t_low=1.01, t_high=1.01, mode="no_cache", device=device
+                    "no_cache",
+                    test_pairs,
+                    test_sims,
+                    t_low=float(np.max(test_sims)) + 1.0,
+                    t_high=float(np.max(test_sims)) + 1.0,
+                    budget_infeasible=False,
+                    mode="no_cache",
+                    device=device,
+                    min_family_n=min_family_n,
                 )
 
             if "sim_ots" in selected:
                 sys_out["sim_ots"] = _eval_decision_system(
-                    "sim_ots", test_pairs, test_sims, t_low=t_sim, t_high=t_sim, mode="no_verifier", device=device
+                    "sim_ots",
+                    test_pairs,
+                    test_sims,
+                    t_low=t_sim_info["threshold"],
+                    t_high=t_sim_info["threshold"],
+                    budget_infeasible=t_sim_info["budget_infeasible"],
+                    mode="no_verifier",
+                    device=device,
+                    min_family_n=min_family_n,
                 )
 
             if "sim_ft" in selected:
@@ -571,17 +629,19 @@ def run_pairs_evaluation(
                     ft_dev_sims = _cosines(ft_enc, dev_pairs)
                     ft_test_sims = _cosines(ft_enc, test_pairs)
 
-                t_ft = tune_similarity_threshold(
+                t_ft_info = tune_similarity_threshold(
                     dev_y, ft_dev_sims, split_name="dev", fp_budget=fp_budget
                 )
                 sys_out["sim_ft"] = _eval_decision_system(
                     "sim_ft",
                     test_pairs,
                     ft_test_sims,
-                    t_low=t_ft,
-                    t_high=t_ft,
+                    t_low=t_ft_info["threshold"],
+                    t_high=t_ft_info["threshold"],
+                    budget_infeasible=t_ft_info["budget_infeasible"],
                     mode="no_verifier",
                     device=device,
+                    min_family_n=min_family_n,
                 )
 
             if "rule_verified" in selected:
@@ -602,15 +662,17 @@ def run_pairs_evaluation(
                     test_sims,
                     t_low=rule_thr["t_low"],
                     t_high=rule_thr["t_high"],
+                    budget_infeasible=rule_thr["budget_infeasible"],
                     v_scores=test_rule,
                     v_thr=rule_thr["verifier_threshold"],
                     mode="borderline",
                     v_latencies_ms=rule_ms,
                     device=device,
+                    min_family_n=min_family_n,
                 )
 
             bi_v = None
-            bi_thr: dict[str, float] = {}
+            bi_thr: dict[str, Any] = {}
             if "bi_encoder_borderline" in selected or "bi_encoder_verify_all" in selected:
                 trained = train_single_seed(
                     split.train,
@@ -634,7 +696,7 @@ def run_pairs_evaluation(
                     ((time.perf_counter() - t0) * 1000.0) / max(1, len(test_pairs)),
                 )
                 bi_thr = tune_three_band_thresholds(
-                    dev_y, dev_sims, dev_bi, split_name="dev", fp_budget=fp_budget
+                    dev_y, dev_sims, dev_bi, split_name="dev", fp_budget=fp_budget, mode="borderline"
                 )
                 if "bi_encoder_borderline" in selected:
                     sys_out["bi_encoder_borderline"] = _eval_decision_system(
@@ -643,24 +705,31 @@ def run_pairs_evaluation(
                         test_sims,
                         t_low=bi_thr["t_low"],
                         t_high=bi_thr["t_high"],
+                        budget_infeasible=bi_thr["budget_infeasible"],
                         v_scores=test_bi,
                         v_thr=bi_thr["verifier_threshold"],
                         mode="borderline",
                         v_latencies_ms=bi_ms,
                         device=device,
+                        min_family_n=min_family_n,
                     )
                 if "bi_encoder_verify_all" in selected:
+                    bi_all_thr = tune_three_band_thresholds(
+                        dev_y, dev_sims, dev_bi, split_name="dev", fp_budget=fp_budget, mode="verify_all"
+                    )
                     sys_out["bi_encoder_verify_all"] = _eval_decision_system(
                         "bi_encoder_verify_all",
                         test_pairs,
                         test_sims,
-                        t_low=bi_thr["t_low"],
-                        t_high=bi_thr["t_high"],
+                        t_low=bi_all_thr["t_low"],
+                        t_high=bi_all_thr["t_high"],
+                        budget_infeasible=bi_all_thr["budget_infeasible"],
                         v_scores=test_bi,
-                        v_thr=bi_thr["verifier_threshold"],
+                        v_thr=bi_all_thr["verifier_threshold"],
                         mode="verify_all",
                         v_latencies_ms=bi_ms,
                         device=device,
+                        min_family_n=min_family_n,
                     )
 
             if "nli_verified" in selected:
@@ -683,20 +752,22 @@ def run_pairs_evaluation(
                     test_sims,
                     t_low=nli_thr["t_low"],
                     t_high=nli_thr["t_high"],
+                    budget_infeasible=nli_thr["budget_infeasible"],
                     v_scores=test_nli,
                     v_thr=nli_thr["verifier_threshold"],
                     mode="borderline",
                     v_latencies_ms=nli_ms,
                     device=device,
+                    min_family_n=min_family_n,
                 )
 
-            if "cross_encoder_verified" in selected:
+            if "cross_encoder_ots" in selected:
                 from verifier.cross_encoder import CrossEncoderVerifier
 
-                ce = CrossEncoderVerifier(model_name=cfg.cross_encoder_model, device=device)
-                dev_ce = ce.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in dev_pairs])
+                ce_ots = CrossEncoderVerifier(model_name=cfg.cross_encoder_model, device=device)
+                dev_ce = ce_ots.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in dev_pairs])
                 t0 = time.perf_counter()
-                test_ce = ce.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in test_pairs])
+                test_ce = ce_ots.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in test_pairs])
                 ce_ms = np.full(
                     len(test_pairs),
                     ((time.perf_counter() - t0) * 1000.0) / max(1, len(test_pairs)),
@@ -704,44 +775,96 @@ def run_pairs_evaluation(
                 ce_thr = tune_three_band_thresholds(
                     dev_y, dev_sims, dev_ce, split_name="dev", fp_budget=fp_budget
                 )
-                sys_out["cross_encoder_verified"] = _eval_decision_system(
-                    "cross_encoder_verified",
+                sys_out["cross_encoder_ots"] = _eval_decision_system(
+                    "cross_encoder_ots",
                     test_pairs,
                     test_sims,
                     t_low=ce_thr["t_low"],
                     t_high=ce_thr["t_high"],
+                    budget_infeasible=ce_thr["budget_infeasible"],
                     v_scores=test_ce,
                     v_thr=ce_thr["verifier_threshold"],
                     mode="borderline",
                     v_latencies_ms=ce_ms,
                     device=device,
+                    min_family_n=min_family_n,
+                )
+
+            if "cross_encoder_ft" in selected:
+                from verifier.cross_encoder import CrossEncoderVerifier, finetune_cross_encoder
+
+                if ce_ft_model_dir:
+                    ce_ft_path = Path(ce_ft_model_dir)
+                else:
+                    ce_manifest = finetune_cross_encoder(
+                        split.train,
+                        split.dev,
+                        split.test,
+                        base_model=cfg.cross_encoder_model,
+                        output_dir=out_dir / "checkpoints" / "cross_encoder_ft",
+                        seed=seed,
+                        device=device,
+                        resume=resume,
+                    )
+                    ce_ft_path = Path(ce_manifest["output_dir"])
+                ce_ft = CrossEncoderVerifier(model_name=str(ce_ft_path), device=device)
+                dev_ce_ft = ce_ft.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in dev_pairs])
+                t0 = time.perf_counter()
+                test_ce_ft = ce_ft.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in test_pairs])
+                ce_ft_ms = np.full(
+                    len(test_pairs),
+                    ((time.perf_counter() - t0) * 1000.0) / max(1, len(test_pairs)),
+                )
+                ce_ft_thr = tune_three_band_thresholds(
+                    dev_y, dev_sims, dev_ce_ft, split_name="dev", fp_budget=fp_budget
+                )
+                sys_out["cross_encoder_ft"] = _eval_decision_system(
+                    "cross_encoder_ft",
+                    test_pairs,
+                    test_sims,
+                    t_low=ce_ft_thr["t_low"],
+                    t_high=ce_ft_thr["t_high"],
+                    budget_infeasible=ce_ft_thr["budget_infeasible"],
+                    v_scores=test_ce_ft,
+                    v_thr=ce_ft_thr["verifier_threshold"],
+                    mode="borderline",
+                    v_latencies_ms=ce_ft_ms,
+                    device=device,
+                    min_family_n=min_family_n,
                 )
 
             if "llm_judge_verified" in selected:
                 active_client = groq_client or GroqClient(cfg)
                 judge = LLMJudgeVerifier(active_client, tier="judge")
                 judge.reset_stats()
+                dev_judge_scores = judge.predict_proba_batch(
+                    [(p.prompt_a, p.prompt_b) for p in dev_pairs]
+                )
                 t0 = time.perf_counter()
-                test_judge = judge.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in test_pairs])
+                test_judge = judge.predict_proba_batch(
+                    [(p.prompt_a, p.prompt_b) for p in test_pairs]
+                )
                 j_stats = judge.get_stats()
                 j_ms = np.full(
                     len(test_pairs),
                     ((time.perf_counter() - t0) * 1000.0) / max(1, len(test_pairs)),
                 )
-                # Use fixed protocol bands (no peeking at test labels; avoids extra DEV judge spend).
-                j_t_low = float(np.clip(np.quantile(dev_sims[np.array(dev_y) == 1], 0.05), 0.35, 0.85))
-                j_t_high = 0.99
+                j_thr = tune_three_band_thresholds(
+                    dev_y, dev_sims, dev_judge_scores, split_name="dev", fp_budget=fp_budget
+                )
                 sys_out["llm_judge_verified"] = _eval_decision_system(
                     "llm_judge_verified",
                     test_pairs,
                     test_sims,
-                    t_low=j_t_low,
-                    t_high=j_t_high,
+                    t_low=j_thr["t_low"],
+                    t_high=j_thr["t_high"],
+                    budget_infeasible=j_thr["budget_infeasible"],
                     v_scores=test_judge,
-                    v_thr=0.50,
+                    v_thr=j_thr["verifier_threshold"],
                     mode="borderline",
                     v_latencies_ms=j_ms,
                     device="api",
+                    min_family_n=min_family_n,
                     judge_cost_usd=j_stats["total_cost_usd"],
                 )
                 sys_out["llm_judge_verified"]["judge_stats"] = j_stats
@@ -754,8 +877,24 @@ def run_pairs_evaluation(
                     if s_name != "bi_encoder_borderline":
                         mc_seed[s_name] = mcnemar_test(my_vec, s_data["_correct_vec"])
 
+            # Req 3: Matched-error-rate frontier gap vs static-threshold frontier (`sim_ots`) with bootstrap CIs.
+            gaps_seed: dict[str, Any] = {}
+            if "sim_ots" in sys_out:
+                static_scores = sys_out["sim_ots"]["_cont_scores"]
+                for s_name, s_data in sys_out.items():
+                    if s_name in {"sim_ots", "no_cache"}:
+                        continue
+                    gaps_seed[s_name] = compute_frontier_gap_bootstrap(
+                        test_y,
+                        s_data["_cont_scores"],
+                        static_scores,
+                        n_resamples=100 if offline_smoke else 300,
+                        seed=seed,
+                    )
+
             for s_data in sys_out.values():
                 s_data.pop("_correct_vec", None)
+                s_data.pop("_cont_scores", None)
 
             hw_m: dict[str, Any] | None = None
             if hw_pairs and bi_v is not None:
@@ -768,12 +907,15 @@ def run_pairs_evaluation(
                     hw_sims,
                     t_low=bi_thr["t_low"],
                     t_high=bi_thr["t_high"],
+                    budget_infeasible=bi_thr["budget_infeasible"],
                     v_scores=hw_bi,
                     v_thr=bi_thr["verifier_threshold"],
                     mode="borderline",
                     device=device,
+                    min_family_n=min_family_n,
                 )
                 hw_m.pop("_correct_vec", None)
+                hw_m.pop("_cont_scores", None)
                 hw_m.pop("curve", None)
                 hw_eval_by_seed[str(seed)] = hw_m
 
@@ -785,6 +927,7 @@ def run_pairs_evaluation(
                         "protocol_sha256": protocol_sha,
                         "systems": sys_out,
                         "mcnemar": mc_seed,
+                        "frontier_gaps": gaps_seed,
                         "handwritten_eval": hw_m,
                     },
                     indent=2,
@@ -793,8 +936,9 @@ def run_pairs_evaluation(
             )
             per_seed_systems[seed] = sys_out
             per_seed_mcnemar[str(seed)] = mc_seed
+            per_seed_frontier_gaps[str(seed)] = gaps_seed
 
-        # D1: LOFO folds (resumable per fold AND per seed!)
+        # D1: LOFO folds (resumable per fold AND per seed)
         lofo_results: dict[str, dict[str, Any]] = {}
         if include_lofo:
             for seed in seeds:
@@ -802,9 +946,7 @@ def run_pairs_evaluation(
                 for fam, l_split in all_lofo.items():
                     fold_key = f"{fam}_seed_{seed}"
                     fold_ckpt = ckpt_dir / f"lofo_{fold_key}.json"
-                    fold_fp = compute_fingerprint(
-                        {"run_fp": run_fp, "fold": fam, "seed": seed}
-                    )
+                    fold_fp = compute_fingerprint({"run_fp": run_fp, "fold": fam, "seed": seed})
                     if resume and fold_ckpt.exists():
                         cached_f = json.loads(fold_ckpt.read_text(encoding="utf-8"))
                         if cached_f.get("fold_fingerprint") == fold_fp:
@@ -843,12 +985,15 @@ def run_pairs_evaluation(
                         l_test_sims,
                         t_low=l_thr["t_low"],
                         t_high=l_thr["t_high"],
+                        budget_infeasible=l_thr["budget_infeasible"],
                         v_scores=l_ts_scores,
                         v_thr=l_thr["verifier_threshold"],
                         mode="borderline",
                         device=device,
+                        min_family_n=min_family_n,
                     )
                     m.pop("_correct_vec", None)
+                    m.pop("_cont_scores", None)
                     m.pop("curve", None)
                     m.pop("failures", None)
                     fold_ckpt.write_text(
@@ -903,7 +1048,7 @@ def run_pairs_evaluation(
                 ab_dv = ab_v.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in split_ab.dev])
                 ab_ts = ab_v.predict_proba_batch([(p.prompt_a, p.prompt_b) for p in test_ab])
                 ab_thr = tune_three_band_thresholds(
-                    dev_ab_y, dev_ab_sims, ab_dv, split_name="dev", fp_budget=fp_budget
+                    dev_ab_y, dev_ab_sims, ab_dv, split_name="dev", fp_budget=fp_budget, mode=pmode
                 )
                 ab_m = _eval_decision_system(
                     ab_name,
@@ -911,10 +1056,12 @@ def run_pairs_evaluation(
                     test_ab_sims,
                     t_low=ab_thr["t_low"],
                     t_high=ab_thr["t_high"],
+                    budget_infeasible=ab_thr["budget_infeasible"],
                     v_scores=ab_ts,
                     v_thr=ab_thr["verifier_threshold"],
                     mode=pmode,
                     device=device,
+                    min_family_n=min_family_n,
                 )
                 rec = {
                     "name": ab_name,
@@ -925,6 +1072,7 @@ def run_pairs_evaluation(
                     "true_hit_retention": ab_m["true_hit_retention"],
                     "f1": ab_m["f1"],
                     "auprc": ab_m["auprc"],
+                    "budget_infeasible": ab_m["budget_infeasible"],
                 }
                 ab_ckpt.write_text(
                     json.dumps({"ablation_fingerprint": ab_fp, "metrics": rec}, indent=2),
@@ -942,14 +1090,16 @@ def run_pairs_evaluation(
         "config_snapshot": cfg_snap,
         "offline_smoke": offline_smoke,
         "datasets": sources,
+        "split_counts": split0_counts,
+        "min_family_n": min_family_n,
         "seeds": list(seeds),
         "all_named_systems": list(ALL_SYSTEMS),
         "systems_selected": selected,
-        # Primary seed view kept for backward compatibility with analysis plots/curves.
         "systems": first_systems,
         "systems_by_seed": {str(s): v for s, v in per_seed_systems.items()},
-        # Req 2: explicit across-seed Student-t 95% CIs vs pooled-over-pairs Wilson 95% CIs.
         "systems_aggregated": systems_agg,
+        "frontier_gap_vs_sim_ots": per_seed_frontier_gaps.get(str(first_seed), {}),
+        "frontier_gap_by_seed": per_seed_frontier_gaps,
         "mcnemar_vs_bi_encoder": per_seed_mcnemar.get(str(first_seed), {}),
         "mcnemar_by_seed": per_seed_mcnemar,
         "lofo": lofo_results,
@@ -960,7 +1110,9 @@ def run_pairs_evaluation(
         if (lofo_results and "bi_encoder_borderline" in first_systems)
         else {},
         "ablations": ablation_by_name_seed,
-        "handwritten_eval": hw_eval_by_seed.get(str(first_seed), {"status": "handwritten_file_missing"}),
+        "handwritten_eval": hw_eval_by_seed.get(
+            str(first_seed), {"status": "handwritten_file_missing"}
+        ),
         "handwritten_eval_by_seed": hw_eval_by_seed,
         "energy": energy.report,
     }
@@ -974,6 +1126,8 @@ def _cli() -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
     parser.add_argument("--fp-budget", type=float, default=0.05)
+    parser.add_argument("--min-family-n", type=int, default=DEFAULT_MIN_FAMILY_N)
+    parser.add_argument("--scaled", action="store_true", help="Build >=10k/2k/2k QQP+PAWS+perturb dataset.")
     parser.add_argument("--qqp-path", default=None)
     parser.add_argument("--paws-path", default=None)
     parser.add_argument("--stsb-path", default=None)
@@ -981,6 +1135,7 @@ def _cli() -> None:
     parser.add_argument("--hf-max-rows", type=int, default=1000)
     parser.add_argument("--handwritten-path", default=str(DEFAULT_HANDWRITTEN_PATH))
     parser.add_argument("--ft-model-dir", default=None)
+    parser.add_argument("--ce-ft-model-dir", default=None)
     parser.add_argument("--systems", nargs="+", default=None, choices=list(ALL_SYSTEMS))
     parser.add_argument("--skip-llm-judge", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -997,9 +1152,11 @@ def _cli() -> None:
         limit=args.limit,
         seeds=tuple(args.seeds),
         fp_budget=args.fp_budget,
+        min_family_n=args.min_family_n,
         include_lofo=not args.no_lofo,
         include_ablations=not args.no_ablations,
         resume=not args.no_resume,
+        scaled=args.scaled,
         qqp_path=args.qqp_path,
         paws_path=args.paws_path,
         stsb_path=args.stsb_path,
@@ -1007,6 +1164,7 @@ def _cli() -> None:
         hf_max_rows=args.hf_max_rows,
         handwritten_path=args.handwritten_path,
         ft_model_dir=args.ft_model_dir,
+        ce_ft_model_dir=args.ce_ft_model_dir,
         systems=args.systems,
         skip_llm_judge=args.skip_llm_judge,
     )
@@ -1025,7 +1183,8 @@ def _cli() -> None:
                 f"FPR={ac['false_positive_hit_rate']['mean']:.2%} "
                 f"[seed95%: {ac['false_positive_hit_rate']['ci_low']:.2%},{ac['false_positive_hit_rate']['ci_high']:.2%}] "
                 f"[poolWilson: {pl['false_positive_hit_rate']['ci_low']:.2%},{pl['false_positive_hit_rate']['ci_high']:.2%}] "
-                f"TPR={ac['true_hit_retention']['mean']:.2%}"
+                f"TPR={ac['true_hit_retention']['mean']:.2%} "
+                f"infeasible={agg['any_budget_infeasible']}"
             )
 
 

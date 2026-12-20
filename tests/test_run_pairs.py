@@ -14,7 +14,11 @@ def test_run_pairs_dry_run_lists_all_nine_systems(tmp_path) -> None:
     assert dry["systems"] == list(ALL_SYSTEMS)
     assert "sim_ft" in dry["systems"]
     assert "llm_judge_verified" in dry["systems"]
+    assert "cross_encoder_ots" in dry["systems"]
+    assert "cross_encoder_ft" in dry["systems"]
+    assert len(dry["systems"]) == 10
     assert dry["seeds"] == [42, 1337, 2026]
+    assert "split_counts" in dry
     assert len(dry["protocol_sha256"]) == 64
 
 

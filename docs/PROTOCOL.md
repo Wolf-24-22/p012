@@ -1,4 +1,4 @@
-# Pre-Experiment Evaluation Protocol (FROZEN)
+# Pre-Experiment Evaluation Protocol (FROZEN — v2)
 
 > **Integrity Rule:** Every decision in this file is fixed **before** running test evaluations.
 > The SHA-256 hash of this file (`protocol_sha256`) is automatically recorded inside every
@@ -16,79 +16,74 @@ See [LABELING_RULE.md](LABELING_RULE.md) for worked examples across all perturba
 
 ---
 
-## 2. Dataset Construction & Leakage-Free Splits
+## 2. Dataset Scale, Construction & Leakage-Free Splits
 
-1. **Sources:**
-   - Controlled perturbation dataset (`data/perturb.py`): 7 non-equivalent hard-negative families
-     (`negation`, `numeric`, `date_time`, `unit`, `entity_swap`, `quantifier`, `antonym`) and
-     4 equivalence-preserving rewrite families (`eq_number_word`, `eq_unit_conv`, `eq_word_order`, `eq_double_neg`).
-   - Public benchmarks (via `--qqp-path` / `--paws-path` / `--stsb-path` or `--use-hf`):
-     - **QQP:** binary `is_duplicate`; linked transitively via `(qid1, qid2)`.
-     - **PAWS:** binary `label` (adversarial word swaps vs paraphrases).
-     - **STS-B:** `score >= 4.5 -> 1`, `score <= 3.0 -> 0`, `(3.0, 4.5)` **dropped**.
-   - Held-out hand-written set (`data/handwritten_pairs.jsonl`, >= 200 pairs).
+1. **Minimum Scale (`--scaled`):**
+   - **Train:** `>= 10,000` pairs
+   - **Dev:** `>= 2,000` pairs
+   - **Test:** `>= 2,000` pairs
+   - Built from **QQP** + **PAWS** + controlled & corpus-derived **perturbation families**.
+   - Every split reports exact `total`, `positive`, `negative`, `by_source`, and `by_family` counts.
+   - **Small-sample guard:** Per-family rates are **suppressed** (`suppressed=True`, `None`) whenever `n < 50`.
 2. **Connected-Component Grouping:** Union-Find groups all pairs sharing `source_question_id`,
-   QQP duplicate IDs `(qid_a, qid_b)`, or identical normalized prompt text (`prompt_a`, `prompt_b`).
+   QQP duplicate IDs `(qid_a, qid_b)` (deterministic text-hash IDs when GLUE omits raw QIDs),
+   or identical normalized prompt text (`prompt_a`, `prompt_b`).
 3. **In-Distribution Split:** 70% train / 15% dev / 15% test over whole connected components.
 4. **D1 Leave-One-Family-Out (LOFO) Splits:** 7 folds (one per non-equivalent family `F`).
-   - Train and dev exclude ALL pairs from `F` and ALL components touching `F`.
-   - Test contains ALL pairs from `F` plus a deterministic 20% subset of positive components.
 5. **Leakage Guard:** `assert_no_leakage(train, dev, test, heldout=handwritten, heldout_family=...)`
    must pass before every training and evaluation run.
 
 ---
 
-## 3. Threshold Selection Rule (DEV ONLY)
+## 3. Uniform DEV Threshold Rule & Infeasible Budget Handling
 
-- **Never** tune thresholds, prompts, or hyperparameters on `test` or on `data/handwritten_pairs.jsonl`.
-  `eval/tune.py` explicitly raises `ValueError` if called on any split containing `"test"`, `"handwritten"`, or `"heldout"`.
-- **Single-threshold similarity baselines (`sim_ots`, `sim_ft`):**
-  Maximize **true-hit retention (TPR)** strictly on `dev` subject to a fixed false-positive budget
-  (`fp_budget`, default `0.05`; primary reporting also includes hit rate at `1%` and `5%` FP budgets).
-- **Three-band verified policies (`rule_verified`, `nli_verified`, `llm_judge_verified`, `cross_encoder_verified`, `bi_encoder_borderline`, `bi_encoder_verify_all`):**
-  - `t_low`: 5th percentile of `dev` positive cosine similarities, clamped to `[0.35, 0.85]`.
-  - `t_high`: lowest candidate in `[0.80, 0.995]` where `dev` negative rate above `t_high` is `<= 1%` (fallback `0.99`).
-  - `verifier_threshold`: maximizes `dev` true-hit retention subject to `dev` overall `FPR <= fp_budget`
-    (fallback to DEV F1-optimal only if the budget is infeasible).
-
----
-
-## 4. Random Seeds & Confidence Interval Reporting
-
-- **Fixed Seeds:** `3` seeds — `(42, 1337, 2026)` — used consistently across embedding fine-tuning,
-  bi-encoder verifier training, LOFO folds, and pairwise evaluation.
-- **Two Distinct CIs Reported (Always Clearly Labeled):**
-  1. **`across_seeds_t_interval`**: Mean, sample std, and 95% Student-$t$ confidence interval across
-     the 3 seeds (`df = n_seeds - 1`), capturing training/initialization variance.
-  2. **`pooled_pairs_wilson_95`**: Wilson score 95% binomial confidence interval computed over the
-     pooled `(tp, fp, fn, tn)` counts across all evaluated seed-pair observations, capturing finite-sample
-     pair variance.
-- **Paired Hypothesis Testing:** Paired McNemar test (exact binomial when discordant count `< 25`,
-  Edwards continuity-corrected $\chi^2$ otherwise) comparing `bi_encoder_borderline` vs. each baseline.
+- **Never** tune thresholds, prompts, or hyperparameters on `test` or `data/handwritten_pairs.jsonl`.
+- **No hard-coded default threshold anywhere.** Candidate thresholds cover the exact DEV score
+  quantiles plus a 201-point linear grid over `[min(dev), max(dev) + 1e-6]`.
+- **Feasible budget (`dev FPR <= fp_budget`):** pick maximum `(TPR, hit_rate, -FPR, threshold)`.
+- **Infeasible budget (no candidate satisfies `fp_budget`):** pick the **strictest achievable
+  threshold** (minimum `FPR`, then maximum `TPR`, then maximum `threshold`) and set
+  `budget_infeasible = true` in the output.
+- This **exact same rule** applies uniformly to every single system (`sim_ots`, `sim_ft`,
+  `rule_verified`, `nli_verified`, `llm_judge_verified`, `cross_encoder_ots`, `cross_encoder_ft`,
+  `bi_encoder_borderline`, `bi_encoder_verify_all`).
 
 ---
 
-## 5. Hand-Written Held-Out Set Freeze Rule
+## 4. Primary Metric: Matched-Error-Rate Frontier
 
-1. Draft pairs in `data/handwritten_pairs.jsonl` are exported via `data.handwritten export-blind`
-   with **draft `label` and `family` columns strictly stripped**.
-2. **Two independent annotators** label the blind sheet using `LABELING_RULE.md`.
-3. Raw percent agreement and **Cohen's kappa** between the two annotators are computed and reported
-   via `data.handwritten score-agreement`.
-4. After adjudicating disagreements, `data/handwritten_pairs.jsonl` is **frozen and committed to git**.
-   It is **never** used for training, early stopping, prompt iteration, or threshold tuning.
+- Sweep thresholds for every system to report **hit rate vs. error rate** across the full curve.
+- Report hit rate and TPR at **1%, 2%, and 5%** error budgets (`at_1pct`, `at_2pct`, `at_5pct`)
+  using the same feasible/infeasible rule above.
+- Report **gap to the static-threshold frontier** (`sim_ots` for pairs; `sim_only_no_ttl` for stream)
+  with **paired bootstrap 95% confidence intervals** (`paired_bootstrap_95`).
 
 ---
 
-## 6. Reproducibility & Independent E2E Judge Rules
+## 5. Required Baselines (10 Named Systems)
 
-1. Every real (non-`--dry-run`) training or evaluation run **fails loudly** (`UncommittedGitError`)
-   if `git_hash` is `"uncommitted"`.
-2. Every long job (embedding fine-tuning, verifier training, LOFO folds, ablations, per-seed pair eval)
-   is **resumable per fold and per seed** via deterministic `job_fingerprint` keys that include `protocol_sha256`.
-3. In `eval/run_e2e.py`, the factual answer-correctness judge (`GROQ_MODEL_E2E_EVAL`) **must** differ
-   from the baseline LLM-judge verifier (`GROQ_MODEL_JUDGE`).
-4. Difficulty checks (`data/splits.py --difficulty-check`) **must** run with a real embedding model
-   (e.g., `BAAI/bge-small-en-v1.5`) for valid results. Passing `--allow-mock` stamps output `"MOCK - not valid"`.
-5. All LLM costs count **both** primary generation calls and LLM-judge calls, keeping independent
-   `cost_usd` distinct from `billed_cost_usd` (`0.0` on SQLite disk-cache hits).
+1. `no_cache`
+2. `sim_ots` (off-the-shelf `BAAI/bge-small-en-v1.5`)
+3. `sim_ft` (contrastive hard-negative fine-tuned `BAAI/bge-small-en-v1.5`)
+4. `rule_verified` (linguistic rule guard)
+5. `nli_verified` (`MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`, dynamic `id2label`)
+6. `llm_judge_verified` (blocking Groq LLM judge, all judge costs counted)
+7. `cross_encoder_ots` (`cross-encoder/ms-marco-MiniLM-L-6-v2` off-the-shelf)
+8. `cross_encoder_ft` (`cross-encoder/ms-marco-MiniLM-L-6-v2` fine-tuned on training pairs)
+9. `bi_encoder_borderline` (proposed 2-stage verifier, borderline band only)
+10. `bi_encoder_verify_all` (proposed 2-stage verifier, verify every candidate >= `t_low`)
+
+---
+
+## 6. Seeds, Dual CIs, Audit & Reproducibility
+
+- **3 fixed seeds:** `(42, 1337, 2026)`. Report BOTH `across_seeds_t_interval` and
+  `pooled_pairs_wilson_95` clearly labeled.
+- **Blind Audit Sheet:** Exported via `data.handwritten export-blind --include-public` combining
+  hand-written held-out pairs **plus 100 QQP/PAWS-derived pairs** with `label`, `family`, and
+  `source` strictly hidden. Score raw agreement, Cohen's kappa, and per-source label noise via
+  `data.handwritten score-agreement`. Freeze `data/handwritten_pairs.jsonl` before final test runs.
+- **Git Guard:** Every real (non-`--dry-run`) run fails loudly (`UncommittedGitError`) if
+  `git_hash == "uncommitted"`.
+- **Resumability:** Every long job (embedding fine-tune, cross-encoder fine-tune, bi-encoder
+  verifier, LOFO folds, ablations, per-seed pair eval) resumes per `(fold, seed)`.

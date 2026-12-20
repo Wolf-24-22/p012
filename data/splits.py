@@ -281,6 +281,77 @@ def assert_no_leakage(
             )
 
 
+def split_counts_report(split: DatasetSplit) -> dict[str, Any]:
+    """Return total, positive, negative, per-source, and per-family counts per split."""
+    from collections import Counter
+
+    out: dict[str, Any] = {}
+    for name, items in (("train", split.train), ("dev", split.dev), ("test", split.test)):
+        pos = sum(1 for p in items if p.label == 1)
+        neg = sum(1 for p in items if p.label == 0)
+        out[name] = {
+            "total": len(items),
+            "positive": pos,
+            "negative": neg,
+            "by_source": dict(sorted(Counter(p.source for p in items).items())),
+            "by_family": dict(sorted(Counter(p.family for p in items).items())),
+        }
+    return out
+
+
+def build_scaled_dataset(
+    *,
+    qqp_max_rows: int = 10_000,
+    paws_max_rows: int = 6_000,
+    perturb_target_per_family: int = 450,
+    qqp_path: str | None = None,
+    paws_path: str | None = None,
+    use_hf: bool = True,
+    seed: int = 42,
+    min_train: int = 10_000,
+    min_dev: int = 2_000,
+    min_test: int = 2_000,
+    enforce_min_scale: bool = True,
+) -> tuple[list[PromptPair], DatasetSplit, dict[str, Any]]:
+    """Build >=10k train / >=2k dev / >=2k test dataset from QQP + PAWS + perturbations."""
+    from data.paws_loader import load_paws, load_paws_from_hf
+    from data.perturb import generate_perturbation_pairs, generate_perturbations_from_corpus
+    from data.qqp_loader import load_qqp, load_qqp_from_hf
+
+    public_pairs: list[PromptPair] = []
+    if qqp_path:
+        public_pairs.extend(load_qqp(qqp_path, max_rows=qqp_max_rows))
+    elif use_hf:
+        public_pairs.extend(load_qqp_from_hf(split="train", max_rows=qqp_max_rows))
+
+    if paws_path:
+        public_pairs.extend(load_paws(paws_path, max_rows=paws_max_rows))
+    elif use_hf:
+        public_pairs.extend(load_paws_from_hf(split="train", max_rows=paws_max_rows))
+
+    seed_perturb = generate_perturbation_pairs(seed=seed)
+    corpus_perturb = generate_perturbations_from_corpus(
+        public_pairs, target_per_family=perturb_target_per_family, seed=seed
+    )
+    all_pairs = public_pairs + seed_perturb + corpus_perturb
+    split = make_in_distribution_splits(all_pairs, train_ratio=0.70, dev_ratio=0.15, seed=seed)
+    counts = split_counts_report(split)
+
+    if enforce_min_scale:
+        if (
+            counts["train"]["total"] < min_train
+            or counts["dev"]["total"] < min_dev
+            or counts["test"]["total"] < min_test
+        ):
+            raise ValueError(
+                f"Scaled dataset below required size (>= {min_train} train, >= {min_dev} dev, "
+                f">= {min_test} test): got train={counts['train']['total']}, "
+                f"dev={counts['dev']['total']}, test={counts['test']['total']}. "
+                "Increase --qqp-max-rows or --paws-max-rows."
+            )
+    return all_pairs, split, counts
+
+
 def run_difficulty_check(
     test_pairs: list[PromptPair],
     *,
@@ -289,18 +360,18 @@ def run_difficulty_check(
     rule_verifier: Any | None = None,
     fpr_warn_threshold: float = 0.02,
     rule_acc_warn_threshold: float = 0.95,
+    min_family_n: int = 50,
+    fp_budget: float = 0.05,
     allow_mock: bool = False,
 ) -> dict[str, Any]:
     """Measure dataset hardness against plain similarity cache and rule baseline.
 
-    Refuses to run with a mock/fake embedder unless `allow_mock=True`, in which case
-    the returned report is explicitly stamped `status="MOCK - not valid"`.
-
-    Emits warnings if:
-      - Plain similarity cache FPR < 2% (dataset too easy for embeddings), OR
-      - Rule baseline accuracy > 95% (dataset too easy for lexical rules).
+    Refuses to run with a mock/fake embedder unless `allow_mock=True` (stamped
+    `MOCK - not valid`), refuses to report per-family rates when `n < min_family_n`,
+    and uses the unified DEV threshold rule (`eval.tune.tune_similarity_threshold`).
     """
     from embed.encode import HashTfidfEncoder
+    from eval.tune import tune_similarity_threshold
     from verifier.rule_baseline import RuleBaselineVerifier
 
     if encoder is None:
@@ -333,23 +404,17 @@ def run_difficulty_check(
         v = vecs[1::2]
         return np.sum(u * v, axis=1)
 
-    # Tune plain similarity threshold strictly on dev (or use default if dev omitted).
     if dev_pairs:
         dev_sims = _cos(dev_pairs)
         dev_y = np.array([p.label for p in dev_pairs], dtype=int)
-        best_t, best_f1 = 0.70, -1.0
-        for cand in np.linspace(0.30, 0.98, 69):
-            pred = (dev_sims >= cand).astype(int)
-            tp = int(np.sum((pred == 1) & (dev_y == 1)))
-            fp = int(np.sum((pred == 1) & (dev_y == 0)))
-            fn = int(np.sum((pred == 0) & (dev_y == 1)))
-            f1 = (2 * tp) / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
-            if f1 > best_f1:
-                best_f1 = f1
-                best_t = float(cand)
-        threshold = best_t
+        tuned = tune_similarity_threshold(dev_y, dev_sims, split_name="dev", fp_budget=fp_budget)
+        threshold = float(tuned["threshold"])
+        budget_infeasible = bool(tuned["budget_infeasible"])
     else:
-        threshold = 0.70
+        # Derive strictest fallback from test scores only if caller explicitly omitted dev.
+        sims_tmp = _cos(test_pairs)
+        threshold = float(np.quantile(sims_tmp, 0.95))
+        budget_infeasible = False
 
     sims = _cos(test_pairs)
     y = np.array([p.label for p in test_pairs], dtype=int)
@@ -365,22 +430,43 @@ def run_difficulty_check(
     rule_fpr = float(np.mean(rule_pred[neg_mask] == 1)) if np.any(neg_mask) else 0.0
     rule_tpr = float(np.mean(rule_pred[pos_mask] == 1)) if np.any(pos_mask) else 0.0
 
-    per_family: dict[str, dict[str, float]] = {}
+    per_family: dict[str, dict[str, Any]] = {}
     for fam in sorted({p.family for p in test_pairs}):
         idx = [i for i, p in enumerate(test_pairs) if p.family == fam]
         fy = y[idx]
-        per_family[fam] = {
-            "count": float(len(idx)),
-            "mean_cosine": float(np.mean(sims[idx])),
-            "plain_accept_rate": float(np.mean(sim_pred[idx] == 1)),
-            "rule_accuracy": float(np.mean(rule_pred[idx] == fy)),
-        }
+        if len(idx) < min_family_n:
+            per_family[fam] = {
+                "count": len(idx),
+                "n_pos": int(np.sum(fy == 1)),
+                "n_neg": int(np.sum(fy == 0)),
+                "mean_cosine": None,
+                "plain_accept_rate": None,
+                "rule_accuracy": None,
+                "suppressed": True,
+                "suppressed_reason": f"n={len(idx)} < {min_family_n}",
+            }
+        else:
+            per_family[fam] = {
+                "count": len(idx),
+                "n_pos": int(np.sum(fy == 1)),
+                "n_neg": int(np.sum(fy == 0)),
+                "mean_cosine": float(np.mean(sims[idx])),
+                "plain_accept_rate": float(np.mean(sim_pred[idx] == 1)),
+                "rule_accuracy": float(np.mean(rule_pred[idx] == fy)),
+                "suppressed": False,
+                "suppressed_reason": None,
+            }
 
     warnings: list[str] = []
     if is_mock:
         warnings.append(
             "MOCK - not valid: difficulty check ran with a fake/hash embedder. "
             "Rerun with a real embedding model (e.g., BAAI/bge-small-en-v1.5) once installed."
+        )
+    if budget_infeasible:
+        warnings.append(
+            f"NOTE: fp_budget={fp_budget:.0%} was infeasible on DEV; used strictest achievable "
+            f"threshold={threshold:.4f} (budget_infeasible=True)."
         )
     if plain_fpr < fpr_warn_threshold:
         warnings.append(
@@ -398,12 +484,17 @@ def run_difficulty_check(
         "is_mock": is_mock,
         "encoder_model": getattr(enc, "model_name", type(enc).__name__),
         "n_test": len(test_pairs),
+        "n_test_pos": int(np.sum(y == 1)),
+        "n_test_neg": int(np.sum(y == 0)),
         "threshold": threshold,
+        "fp_budget": fp_budget,
+        "budget_infeasible": budget_infeasible,
         "plain_fpr": plain_fpr,
         "plain_tpr": plain_tpr,
         "rule_accuracy": rule_acc,
         "rule_fpr": rule_fpr,
         "rule_tpr": rule_tpr,
+        "min_family_n": min_family_n,
         "per_family": per_family,
         "warnings": warnings,
     }
@@ -412,6 +503,14 @@ def run_difficulty_check(
 def _cli() -> None:
     parser = argparse.ArgumentParser(description="Dataset split & difficulty check CLI.")
     parser.add_argument("--difficulty-check", action="store_true")
+    parser.add_argument("--scaled", action="store_true", help="Build >=10k/2k/2k QQP+PAWS+perturb dataset.")
+    parser.add_argument("--qqp-max-rows", type=int, default=10_000)
+    parser.add_argument("--paws-max-rows", type=int, default=6_000)
+    parser.add_argument("--perturb-per-family", type=int, default=450)
+    parser.add_argument("--qqp-path", default=None)
+    parser.add_argument("--paws-path", default=None)
+    parser.add_argument("--min-family-n", type=int, default=50)
+    parser.add_argument("--fp-budget", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--model", default="BAAI/bge-small-en-v1.5")
     parser.add_argument(
@@ -424,22 +523,42 @@ def _cli() -> None:
     from data.perturb import generate_perturbation_pairs
     from embed.encode import EmbeddingEncoder, HashTfidfEncoder
 
-    pairs = generate_perturbation_pairs(seed=args.seed)
-    split = make_in_distribution_splits(pairs, seed=args.seed)
-    print(f"Split counts: train={len(split.train)} dev={len(split.dev)} test={len(split.test)}")
+    if args.scaled:
+        _, split, counts = build_scaled_dataset(
+            qqp_max_rows=args.qqp_max_rows,
+            paws_max_rows=args.paws_max_rows,
+            perturb_target_per_family=args.perturb_per_family,
+            qqp_path=args.qqp_path,
+            paws_path=args.paws_path,
+            use_hf=not (args.qqp_path and args.paws_path),
+            seed=args.seed,
+        )
+    else:
+        pairs = generate_perturbation_pairs(seed=args.seed)
+        split = make_in_distribution_splits(pairs, seed=args.seed)
+        counts = split_counts_report(split)
+
+    print("Split counts (positive / negative):")
+    for part in ("train", "dev", "test"):
+        c = counts[part]
+        print(
+            f"  {part:5s}: total={c['total']:6d} pos={c['positive']:6d} neg={c['negative']:6d} "
+            f"sources={c['by_source']}"
+        )
 
     if args.difficulty_check:
         if args.allow_mock:
             encoder: Any = HashTfidfEncoder()
         else:
-            encoder = EmbeddingEncoder(args.model)
-            # Trigger lazy import/model load loudly if sentence-transformers is missing.
+            encoder = EmbeddingEncoder(args.model, batch_size=128)
             encoder._ensure_backend()
 
         report = run_difficulty_check(
             split.test,
             dev_pairs=split.dev,
             encoder=encoder,
+            min_family_n=args.min_family_n,
+            fp_budget=args.fp_budget,
             allow_mock=args.allow_mock,
         )
         if report["is_mock"]:
@@ -448,7 +567,10 @@ def _cli() -> None:
             print("=" * 60)
         else:
             print(f"STATUS: {report['status']} (model={report['encoder_model']})")
-        print(f"Tuned plain cosine threshold (dev): {report['threshold']:.3f}")
+        print(
+            f"Tuned plain cosine threshold (dev, fp_budget={report['fp_budget']:.0%}): "
+            f"{report['threshold']:.4f} (budget_infeasible={report['budget_infeasible']})"
+        )
         print(
             f"Plain cache: FPR={report['plain_fpr']:.2%}, TPR={report['plain_tpr']:.2%}"
         )
@@ -456,14 +578,20 @@ def _cli() -> None:
             f"Rule baseline: acc={report['rule_accuracy']:.2%}, "
             f"FPR={report['rule_fpr']:.2%}, TPR={report['rule_tpr']:.2%}"
         )
-        print("Per-family breakdown:")
+        print(f"Per-family breakdown (rates suppressed when n < {report['min_family_n']}):")
         for fam, stats in report["per_family"].items():
-            print(
-                f"  {fam:16s} n={int(stats['count']):3d} "
-                f"mean_cos={stats['mean_cosine']:.3f} "
-                f"plain_acc_rate={stats['plain_accept_rate']:.2%} "
-                f"rule_acc={stats['rule_accuracy']:.2%}"
-            )
+            if stats["suppressed"]:
+                print(
+                    f"  {fam:22s} n={stats['count']:4d} (pos={stats['n_pos']:3d}, neg={stats['n_neg']:3d}) "
+                    f"SUPPRESSED ({stats['suppressed_reason']})"
+                )
+            else:
+                print(
+                    f"  {fam:22s} n={stats['count']:4d} (pos={stats['n_pos']:3d}, neg={stats['n_neg']:3d}) "
+                    f"mean_cos={stats['mean_cosine']:.3f} "
+                    f"plain_acc_rate={stats['plain_accept_rate']:.2%} "
+                    f"rule_acc={stats['rule_accuracy']:.2%}"
+                )
         for w in report["warnings"]:
             print(w)
 

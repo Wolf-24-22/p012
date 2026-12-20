@@ -73,8 +73,21 @@ def load_qqp(
     return pairs
 
 
-def load_qqp_from_hf(split: str = "validation", *, max_rows: int | None = None) -> list[PromptPair]:
-    """Optional Hugging Face datasets loader for GLUE QQP."""
+def _question_hash_id(text: str) -> str:
+    import hashlib
+    import re
+
+    norm = re.sub(r"\s+", " ", text.strip().lower())
+    return "qqp_h_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def load_qqp_from_hf(split: str = "train", *, max_rows: int | None = None) -> list[PromptPair]:
+    """Optional Hugging Face datasets loader for GLUE QQP.
+
+    Assigns deterministic normalized-text hash IDs to `qid_a`/`qid_b` when GLUE
+    omits raw Quora question IDs so `data.splits` still groups duplicate
+    questions into connected components via Union-Find.
+    """
     try:
         from datasets import load_dataset
     except ImportError as exc:
@@ -93,6 +106,8 @@ def load_qqp_from_hf(split: str = "validation", *, max_rows: int | None = None) 
         if not q1 or not q2:
             continue
         row_id = row.get("idx", idx)
+        qa = _question_hash_id(q1)
+        qb = _question_hash_id(q2)
         pairs.append(
             PromptPair(
                 pair_id=f"qqp_{split}_{row_id}",
@@ -101,9 +116,9 @@ def load_qqp_from_hf(split: str = "validation", *, max_rows: int | None = None) 
                 label=label,
                 source="qqp",
                 family="qqp_paraphrase" if label == 1 else "qqp_negative",
-                source_question_id=f"qqp_{split}_q_{row_id}",
-                qid_a=None,
-                qid_b=None,
+                source_question_id=qa,
+                qid_a=qa,
+                qid_b=qb,
             )
         )
     return pairs

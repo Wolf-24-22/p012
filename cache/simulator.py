@@ -210,6 +210,14 @@ class CacheSimulator:
                     )
                 )
 
+            # Continuous decision score for matched-error-rate frontier sweeps.
+            if decision.verifier_score is not None:
+                d_score = float(decision.verifier_score)
+            elif decision.expired or decision.reason == "miss_volatile_bypass":
+                d_score = 0.0
+            else:
+                d_score = float(decision.similarity)
+
             rec = {
                 "step": ev.step,
                 "prompt": ev.prompt,
@@ -218,6 +226,7 @@ class CacheSimulator:
                 "category": ev.category,
                 "similarity": float(decision.similarity),
                 "verifier_score": decision.verifier_score,
+                "decision_score": d_score,
                 "verifier_called": decision.verifier_called,
                 "verifier_latency_s": float(decision.verifier_latency_s),
                 "overhead_latency_s": float(overhead_s),

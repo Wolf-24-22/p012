@@ -84,34 +84,47 @@ def export_blind_audit_sheet(
     output_csv: str | Path,
     *,
     sample_size: int = 200,
+    public_pairs: list[PromptPair] | None = None,
+    public_sample_size: int = 100,
     seed: int = 42,
     shuffle: bool = True,
 ) -> Path:
-    """Write a stratified blind CSV strictly hiding draft `label` and `family`."""
+    """Write a stratified blind CSV strictly hiding draft `label`, `family`, and `source`.
+
+    When `public_pairs` (QQP/PAWS-derived) are provided, adds a stratified sample
+    of up to `public_sample_size` (default 100) pairs shuffled blindly into the
+    sheet so public-dataset label noise is measured alongside the handwritten set.
+    """
     if not pairs:
         raise ValueError("Cannot export blind audit sheet from empty pair list.")
 
     rng = random.Random(seed)
-    if sample_size >= len(pairs):
-        selected = list(pairs)
-    else:
-        by_fam: dict[str, list[PromptPair]] = defaultdict(list)
-        for p in pairs:
-            by_fam[p.family].append(p)
-        for fam_list in by_fam.values():
-            rng.shuffle(fam_list)
 
-        # Stratified round-robin sampling so every family is represented.
-        selected = []
-        fam_keys = sorted(by_fam.keys())
-        while len(selected) < sample_size:
-            added_any = False
-            for fam in fam_keys:
-                if by_fam[fam] and len(selected) < sample_size:
-                    selected.append(by_fam[fam].pop())
-                    added_any = True
-            if not added_any:
+    def _stratified_sample(items: list[PromptPair], k: int) -> list[PromptPair]:
+        if k <= 0 or not items:
+            return []
+        if k >= len(items):
+            return list(items)
+        by_key: dict[str, list[PromptPair]] = defaultdict(list)
+        for p in items:
+            by_key[f"{p.source}:{p.family}:{p.label}"].append(p)
+        for lst in by_key.values():
+            rng.shuffle(lst)
+        picked: list[PromptPair] = []
+        keys = sorted(by_key.keys())
+        while len(picked) < k:
+            added = False
+            for key in keys:
+                if by_key[key] and len(picked) < k:
+                    picked.append(by_key[key].pop())
+                    added = True
+            if not added:
                 break
+        return picked
+
+    selected = _stratified_sample(pairs, sample_size)
+    if public_pairs:
+        selected.extend(_stratified_sample(public_pairs, public_sample_size))
 
     if shuffle:
         rng.shuffle(selected)
@@ -217,10 +230,15 @@ def compute_inter_annotator_agreement(
 
     if pairs is not None:
         fam_map = {p.pair_id: p.family for p in pairs}
+        src_map = {p.pair_id: p.source for p in pairs}
+        lbl_map = {p.pair_id: p.label for p in pairs}
         by_fam: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        by_src: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
         for pid, la, lb in zip(shared, vals_a, vals_b):
             if pid in fam_map:
                 by_fam[fam_map[pid]].append((la, lb))
+            if pid in src_map:
+                by_src[src_map[pid]].append((la, lb, lbl_map[pid]))
         report["per_family"] = {
             fam: {
                 "count": len(items),
@@ -228,6 +246,15 @@ def compute_inter_annotator_agreement(
                 "disagreements": sum(1 for a, b in items if a != b),
             }
             for fam, items in sorted(by_fam.items())
+        }
+        report["by_source"] = {
+            src: {
+                "count": len(items),
+                "annotator_agreement": sum(1 for a, b, _ in items if a == b) / len(items),
+                "label_noise_rate_vs_a": sum(1 for a, _, orig in items if a != orig) / len(items),
+                "label_noise_rate_vs_b": sum(1 for _, b, orig in items if b != orig) / len(items),
+            }
+            for src, items in sorted(by_src.items())
         }
     return report
 
@@ -294,6 +321,11 @@ def _cli() -> None:
     p_exp.add_argument("--input", default=str(DEFAULT_HANDWRITTEN_PATH))
     p_exp.add_argument("--output", default="results/audit_blind_sheet.csv")
     p_exp.add_argument("--sample-size", type=int, default=200)
+    p_exp.add_argument("--include-public", action="store_true", help="Add QQP/PAWS audit sample.")
+    p_exp.add_argument("--public-sample-size", type=int, default=100)
+    p_exp.add_argument("--qqp-path", default=None)
+    p_exp.add_argument("--paws-path", default=None)
+    p_exp.add_argument("--use-hf", action="store_true")
     p_exp.add_argument("--seed", type=int, default=42)
 
     p_agr = sub.add_parser("score-agreement", help="Score agreement between two annotator CSVs.")
@@ -305,10 +337,32 @@ def _cli() -> None:
     args = parser.parse_args()
     if args.command == "export-blind":
         pairs = load_handwritten_pairs(args.input)
+        pub_pairs: list[PromptPair] = []
+        if args.include_public or args.qqp_path or args.paws_path or args.use_hf:
+            from data.paws_loader import load_paws, load_paws_from_hf
+            from data.qqp_loader import load_qqp, load_qqp_from_hf
+
+            if args.qqp_path:
+                pub_pairs.extend(load_qqp(args.qqp_path, max_rows=500))
+            elif args.use_hf or args.include_public:
+                pub_pairs.extend(load_qqp_from_hf(split="train", max_rows=500))
+            if args.paws_path:
+                pub_pairs.extend(load_paws(args.paws_path, max_rows=500))
+            elif args.use_hf or args.include_public:
+                pub_pairs.extend(load_paws_from_hf(split="train", max_rows=500))
         out = export_blind_audit_sheet(
-            pairs, args.output, sample_size=args.sample_size, seed=args.seed
+            pairs,
+            args.output,
+            sample_size=args.sample_size,
+            public_pairs=pub_pairs or None,
+            public_sample_size=args.public_sample_size,
+            seed=args.seed,
         )
-        print(f"Exported blind audit sheet ({min(args.sample_size, len(pairs))} rows) to {out}")
+        n_hw = min(args.sample_size, len(pairs))
+        n_pub = min(args.public_sample_size, len(pub_pairs)) if pub_pairs else 0
+        print(
+            f"Exported blind audit sheet ({n_hw} handwritten + {n_pub} QQP/PAWS = {n_hw + n_pub} rows) to {out}"
+        )
     elif args.command == "score-agreement":
         la = load_annotator_sheet(args.annotator_a)
         lb = load_annotator_sheet(args.annotator_b)
