@@ -47,3 +47,7 @@ def test_verify_all_and_ttl_expiry() -> None:
 
     stale = policy.decide("q", np.array([1.0, 0.0], dtype=np.float32), entry, 0.99, query_time_s=300.0)
     assert not stale.accepted and stale.expired and stale.reason == "miss_ttl_expired"
+
+    # Low similarity unrelated entry must be miss_low_sim, NOT miss_ttl_expired.
+    unrelated = policy.decide("q", np.array([0.0, 1.0], dtype=np.float32), entry, 0.30, query_time_s=300.0)
+    assert not unrelated.accepted and not unrelated.expired and unrelated.reason == "miss_low_sim"

@@ -65,9 +65,14 @@ DEFAULT_PRESETS: tuple[PresetPrompt, ...] = (
         "Similarity-only FALSE HIT; Stage-2 verifier REJECTS!",
     ),
     PresetPrompt(
-        "6. Volatile prompt (stock price)",
+        "6. Volatile warm-up (AAPL price)",
         "What is the current stock price of AAPL right now?",
-        "D2 TTL expires after 5 min simulated time (stale-hit protection).",
+        "Caches volatile answer with 5-minute D2 TTL.",
+    ),
+    PresetPrompt(
+        "7. Volatile repeat after 10m (stale check)",
+        "What is the current stock price of AAPL right now?",
+        "Sim-only serves STALE HIT; Two-Stage expires via D2 TTL!",
     ),
 )
 
@@ -363,17 +368,33 @@ def _render_results_tab() -> None:
             for name, m in data.get("systems", {}).items()
         ]
         st.dataframe(pd.DataFrame(rows), use_container_width=True)
-        if data.get("lofo_dev"):
-            st.markdown("**D1 Leave-One-Family-Out (DEV preview across unseen families):**")
+        if data.get("frontier_gap_vs_sim_ots_dev"):
+            st.markdown("**Matched-Error Frontier Gap vs. Static Threshold (`sim_ots` on DEV):**")
+            gap_rows = []
+            for s_name, g in data["frontier_gap_vs_sim_ots_dev"].items():
+                for bk in ("at_1pct", "at_2pct", "at_5pct"):
+                    pt = g.get(bk, {})
+                    gap_rows.append(
+                        {
+                            "System": s_name,
+                            "Budget": bk,
+                            "Hit Rate Gap": round(pt.get("hit_rate_gap", 0.0), 4),
+                            "Bootstrap 95% CI": f"[{pt.get('hit_rate_gap_ci', [0,0])[0]:+.4f}, {pt.get('hit_rate_gap_ci', [0,0])[1]:+.4f}]",
+                            "TPR Gap": round(pt.get("tpr_gap", 0.0), 4),
+                        }
+                    )
+            st.dataframe(pd.DataFrame(gap_rows), use_container_width=True)
+        if data.get("lofo_checkpoints_dev"):
+            st.markdown("**D1 Leave-One-Family-Out Checkpoints (Trained & Saved for All 7 Folds):**")
             lofo_rows = [
                 {
                     "Held-Out Family": fam,
-                    "FPR": round(m["false_positive_hit_rate"], 4),
-                    "TPR": round(m["true_hit_retention"], 4),
-                    "F1": round(m["f1"], 4),
-                    "AUPRC": round(m["auprc"], 4) if m.get("auprc") is not None else None,
+                    "Train Pairs": info["train_count"],
+                    "Seen-DEV Pairs": info["dev_count"],
+                    "Best Epoch": info["best_epoch"],
+                    "Seen-DEV AUPRC": round(info["dev_auprc"], 4),
                 }
-                for fam, m in data["lofo_dev"].items()
+                for fam, info in data["lofo_checkpoints_dev"].items()
             ]
             st.dataframe(pd.DataFrame(lofo_rows), use_container_width=True)
     else:
@@ -459,10 +480,11 @@ def main() -> None:
             st.subheader("Preset Scenarios (Click in Order)")
             for preset in DEFAULT_PRESETS:
                 if st.button(preset.label, key=preset.label, help=preset.expected_note):
-                    ctrl.submit(preset.prompt, advance_seconds=float(advance_s))
-            if st.button("Run Full 6-Step Walkthrough", type="secondary"):
+                    step_adv = 600.0 if "after 10m" in preset.label else float(advance_s)
+                    ctrl.submit(preset.prompt, advance_seconds=step_adv)
+            if st.button("Run Full 7-Step Walkthrough", type="secondary"):
                 for preset in DEFAULT_PRESETS:
-                    step_adv = 600.0 if "Volatile" in preset.label else float(advance_s)
+                    step_adv = 600.0 if "after 10m" in preset.label else float(advance_s)
                     ctrl.submit(preset.prompt, advance_seconds=step_adv)
         with col_custom:
             st.subheader("Custom Prompt")

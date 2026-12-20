@@ -101,24 +101,7 @@ class CachePolicy:
                 expired=False,
             )
 
-        # D2 TTL expiry check (no-op when TimeSensitivityConfig.enabled=False).
-        if self.ttl_policy.is_expired(
-            category=cat, cached_at_s=candidate.created_at_s, query_time_s=query_time_s
-        ):
-            return CacheDecision(
-                accepted=False,
-                reason="miss_ttl_expired",
-                similarity=similarity,
-                verifier_score=None,
-                verifier_called=False,
-                verifier_latency_s=0.0,
-                category=cat,
-                t_low_effective=t_low_eff,
-                t_high_effective=t_high_eff,
-                expired=True,
-            )
-
-        # Band 1: sim < t_low -> clear miss, never spend verifier compute.
+        # Band 1: sim < t_low -> clear miss, never spend verifier or treat unrelated entry as expired.
         if similarity < t_low_eff:
             return CacheDecision(
                 accepted=False,
@@ -131,6 +114,24 @@ class CachePolicy:
                 t_low_effective=t_low_eff,
                 t_high_effective=t_high_eff,
                 expired=False,
+            )
+
+        # D2 TTL expiry check on the matched candidate entry (no-op when disabled).
+        cand_cat = candidate.category or cat
+        if self.ttl_policy.is_expired(
+            category=cand_cat, cached_at_s=candidate.created_at_s, query_time_s=query_time_s
+        ):
+            return CacheDecision(
+                accepted=False,
+                reason="miss_ttl_expired",
+                similarity=similarity,
+                verifier_score=None,
+                verifier_called=False,
+                verifier_latency_s=0.0,
+                category=cand_cat,
+                t_low_effective=t_low_eff,
+                t_high_effective=t_high_eff,
+                expired=True,
             )
 
         # Baseline mode: similarity-only cache without Stage-2 verifier.

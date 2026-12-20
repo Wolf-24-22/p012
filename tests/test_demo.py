@@ -26,6 +26,6 @@ def test_demo_controller_side_by_side_comparison() -> None:
 
 
 def test_demo_presets_and_missing_checkpoint_fallback(tmp_path) -> None:
-    assert len(DEFAULT_PRESETS) == 6
+    assert len(DEFAULT_PRESETS) == 7
     probe = load_real_backend(checkpoint_dir=tmp_path / "missing_ckpt")
     assert probe["loaded"] is False
