@@ -40,6 +40,7 @@ from data.paws_loader import load_paws, load_paws_from_hf
 from data.perturb import generate_perturbation_pairs
 from data.qqp_loader import load_qqp, load_qqp_from_hf
 from data.splits import (
+    DatasetSplit,
     assert_no_leakage,
     build_scaled_dataset,
     make_all_lofo_splits,
@@ -99,10 +100,15 @@ def _load_all_datasets(
     hf_max_rows: int = 1000,
     include_perturb: bool = True,
     encoder: Any | None = None,
-) -> tuple[list[PromptPair], list[str], dict[str, Any] | None]:
-    """Combine controlled perturbation pairs with optional public benchmark datasets."""
+) -> tuple[list[PromptPair], list[str], dict[str, Any] | None, DatasetSplit | None]:
+    """Combine controlled perturbation pairs with optional public benchmark datasets.
+
+    For `scaled=True` the FROZEN split returned by `build_scaled_dataset` is passed
+    back as the 4th value and must be used as-is. Re-splitting the scaled pairs
+    would silently move frozen TEST pairs into train/dev and break the protocol.
+    """
     if scaled:
-        pairs, _, counts, _ = build_scaled_dataset(
+        pairs, frozen_split, counts, _ = build_scaled_dataset(
             qqp_path=str(qqp_path) if qqp_path else None,
             paws_path=str(paws_path) if paws_path else None,
             use_hf=use_hf or not (qqp_path and paws_path),
@@ -110,7 +116,12 @@ def _load_all_datasets(
             mine_qqp_hard_neg=encoder is not None,
             seed=seed,
         )
-        return pairs, ["scaled(qqp_hard_neg+paws+perturb)"], counts.get("easy_negatives")
+        return (
+            pairs,
+            ["scaled(qqp_hard_neg+paws+perturb)"],
+            counts.get("easy_negatives"),
+            frozen_split,
+        )
 
     pairs = []
     sources: list[str] = []
@@ -142,7 +153,7 @@ def _load_all_datasets(
 
     if not pairs:
         raise ValueError("No datasets selected. Enable perturb or pass benchmark paths/--use-hf.")
-    return pairs, sources, None
+    return pairs, sources, None, None
 
 
 def _eval_decision_system(
@@ -471,10 +482,12 @@ def run_pairs_evaluation(
     )
     protocol_sha = get_protocol_hash()
 
+    # The encoder is needed even for --dry-run so QQP hard-negative mining runs and
+    # the reported split counts match the frozen dataset exactly.
     load_encoder = None
-    if scaled and not dry_run:
+    if scaled:
         load_encoder = HashTfidfEncoder() if offline_smoke else EmbeddingEncoder(cfg.embed_model_ots, batch_size=128)
-    base_pairs, sources, easy_neg_counts = _load_all_datasets(
+    base_pairs, sources, easy_neg_counts, frozen_split = _load_all_datasets(
         seed=seeds[0],
         scaled=scaled,
         qqp_path=qqp_path,
@@ -484,7 +497,13 @@ def run_pairs_evaluation(
         hf_max_rows=hf_max_rows,
         encoder=load_encoder,
     )
-    split0 = make_in_distribution_splits(base_pairs, seed=seeds[0])
+    def _split_for(seed: int) -> DatasetSplit:
+        """Frozen split for --scaled (seeds vary model init only); re-split otherwise."""
+        if frozen_split is not None:
+            return frozen_split
+        return make_in_distribution_splits(base_pairs, seed=seed)
+
+    split0 = _split_for(seeds[0])
     split0_counts = split_counts_report(split0)
     preview_test = split0.test[:limit] if limit else split0.test
 
@@ -573,7 +592,7 @@ def run_pairs_evaluation(
                         hw_eval_by_seed[str(seed)] = cached["handwritten_eval"]
                     continue
 
-            split = make_in_distribution_splits(base_pairs, seed=seed)
+            split = _split_for(seed)
             test_pairs = split.test[:limit] if limit else split.test
             dev_pairs = split.dev
             dev_y = [p.label for p in dev_pairs]
@@ -1021,7 +1040,7 @@ def run_pairs_evaluation(
                 ("diff_only_with_hn", "diff_only", True, "borderline"),
                 ("cosine_only", "cosine_only", True, "borderline"),
             ]
-            split_ab = make_in_distribution_splits(base_pairs, seed=seeds[0])
+            split_ab = _split_for(seeds[0])
             test_ab = split_ab.test[:limit] if limit else split_ab.test
             dev_ab_sims = _cosines(encoder, split_ab.dev)
             test_ab_sims = _cosines(encoder, test_ab)

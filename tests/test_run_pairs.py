@@ -100,3 +100,40 @@ def test_run_pairs_three_seed_aggregation_and_external_loaders(tmp_path) -> None
         groq_client=fake_client,
     )
     assert res2["run_fingerprint"] == res["run_fingerprint"]
+
+
+def test_scaled_loader_returns_frozen_split_without_resplitting(monkeypatch) -> None:
+    """--scaled must hand back build_scaled_dataset's FROZEN split, never a re-split."""
+    import eval.run_pairs as rp
+    from data import PromptPair
+    from data.splits import DatasetSplit
+
+    def _pair(pid: str, label: int) -> PromptPair:
+        return PromptPair(
+            pair_id=pid,
+            prompt_a=f"a {pid}",
+            prompt_b=f"b {pid}",
+            label=label,
+            source="perturb",
+            family="numeric" if label == 0 else "eq_word_order",
+            source_question_id=f"src_{pid}",
+        )
+
+    frozen = DatasetSplit(
+        name="frozen",
+        train=[_pair("tr1", 1), _pair("tr2", 0)],
+        dev=[_pair("dv1", 1)],
+        test=[_pair("te1", 0)],
+    )
+    all_pairs = frozen.train + frozen.dev + frozen.test
+
+    def _fake_build(**_: object):
+        return all_pairs, frozen, {"easy_negatives": {}}, None
+
+    monkeypatch.setattr(rp, "build_scaled_dataset", _fake_build)
+    pairs, sources, _, split = rp._load_all_datasets(seed=42, scaled=True, encoder=object())
+
+    assert split is frozen
+    assert [p.pair_id for p in split.test] == ["te1"]
+    assert len(pairs) == 4
+    assert sources == ["scaled(qqp_hard_neg+paws+perturb)"]
