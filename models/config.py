@@ -60,6 +60,8 @@ class ProjectConfig:
 
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_pricing_source_url: str = ""
+    groq_pricing_checked_date: str = ""
     models: dict[str, ModelSpec] = field(default_factory=dict)
     embed_model_ots: str = "BAAI/bge-small-en-v1.5"
     embed_model_bi_encoder: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -145,6 +147,8 @@ def load_config(env_path: str | Path | None = None) -> ProjectConfig:
     return ProjectConfig(
         groq_api_key=_get("GROQ_API_KEY", "").strip(),
         groq_base_url=_get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/"),
+        groq_pricing_source_url=_get("GROQ_PRICING_SOURCE_URL", ""),
+        groq_pricing_checked_date=_get("GROQ_PRICING_CHECKED_DATE", ""),
         models=models,
         embed_model_ots=_get("EMBED_MODEL_OTS", "BAAI/bge-small-en-v1.5"),
         embed_model_bi_encoder=_get(

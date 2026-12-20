@@ -396,9 +396,20 @@ def _estimate_dry_run(
     fp_budget: float,
 ) -> dict[str, Any]:
     """Return full system list, split counts, seeds, protocol hash, and cost/time estimate."""
-    judge_in_tok, judge_out_tok = 160, 35
-    judge_cost_per = (judge_in_tok * 0.05 + judge_out_tok * 0.08) / 1_000_000.0
+    judge_in_tok, judge_out_tok = 220, 120
+    judge_spec = cfg_snap.get("models", {}).get("judge", {})
+    j_in_p = float(judge_spec.get("price_in_per_1m", 0.33))
+    j_out_p = float(judge_spec.get("price_out_per_1m", 0.71))
+    judge_cost_per = (judge_in_tok * j_in_p + judge_out_tok * j_out_p) / 1_000_000.0
     runs_judge = "llm_judge_verified" in selected_systems
+    unique_calls = n_pairs if runs_judge else 0
+    total_calls = (n_pairs * len(seeds)) if runs_judge else 0
+    # 20b comparison variant (using console.groq.com openai/gpt-oss-20b pricing)
+    fast_spec = cfg_snap.get("models", {}).get("fast", {})
+    f_cost_per = (
+        judge_in_tok * float(fast_spec.get("price_in_per_1m", 0.17))
+        + judge_out_tok * float(fast_spec.get("price_out_per_1m", 0.36))
+    ) / 1_000_000.0
     return {
         "dry_run": True,
         "all_named_systems": list(ALL_SYSTEMS),
@@ -408,10 +419,16 @@ def _estimate_dry_run(
         "split_counts": split_counts,
         "fp_budget_dev": fp_budget,
         "n_test_pairs_per_seed": n_pairs,
-        "estimated_llm_judge_calls": (n_pairs * len(seeds)) if runs_judge else 0,
-        "estimated_llm_judge_cost_usd": round(
-            (n_pairs * len(seeds) * judge_cost_per) if runs_judge else 0.0, 6
-        ),
+        "judge_model_id": judge_spec.get("model_id"),
+        "judge_price_per_1m": {"input": j_in_p, "output": j_out_p},
+        "judge_assumed_tokens": {"input": judge_in_tok, "output": judge_out_tok},
+        "estimated_llm_judge_calls": total_calls,
+        "estimated_llm_judge_unique_calls": unique_calls,
+        "estimated_llm_judge_cost_usd": round(unique_calls * judge_cost_per, 6),
+        "estimated_llm_judge_cost_uncached_all_seeds_usd": round(total_calls * judge_cost_per, 6),
+        "estimated_llm_judge_20b_unique_cost_usd": round(unique_calls * f_cost_per, 6),
+        "groq_pricing_source_url": cfg_snap.get("groq_pricing_source_url"),
+        "groq_pricing_checked_date": cfg_snap.get("groq_pricing_checked_date"),
         "estimated_cpu_time_s": round(n_pairs * len(seeds) * 0.08, 1),
         "estimated_gpu_time_s": round(n_pairs * len(seeds) * 0.015, 1),
         "protocol_sha256": cfg_snap["protocol_sha256"],
