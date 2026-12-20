@@ -79,12 +79,15 @@ class LLMJudgeVerifier:
 
     def predict_proba(self, prompt_a: str, prompt_b: str) -> float:
         user_prompt = f"Prompt A: {prompt_a}\nPrompt B: {prompt_b}\nAre A and B equivalent?"
+        spec = self.client.config.models.get(self.tier)
+        is_gpt_oss = bool(spec and spec.model_id.startswith("openai/gpt-oss-"))
         res = self.client.call_model(
             tier=self.tier,
             prompt=user_prompt,
             temperature=0.0,
             system_prompt=JUDGE_SYSTEM_PROMPT,
-            max_tokens=120,
+            max_tokens=512,
+            reasoning_effort="low" if is_gpt_oss else None,
         )
         self.calls += 1
         self.total_cost_usd += float(res["cost_usd"])

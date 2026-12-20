@@ -232,6 +232,7 @@ class GroqClient:
         system_prompt: str = "",
         max_tokens: int = 512,
         use_cache: bool = True,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         """Call a Groq model tier with disk caching, retry backoff, and cost accounting."""
         spec = self._get_spec(tier)
@@ -276,12 +277,14 @@ class GroqClient:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        payload = {
+        payload: dict[str, Any] = {
             "model": spec.model_id,
             "messages": messages,
             "temperature": float(temperature),
             "max_tokens": int(max_tokens),
         }
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
 
         last_err: str = ""
         for attempt in range(self.max_retries + 1):
