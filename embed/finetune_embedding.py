@@ -49,10 +49,11 @@ def finetune_embedding_model(
     base_model: str = "BAAI/bge-small-en-v1.5",
     output_dir: str | Path = "results/checkpoints/ft_embedding",
     seed: int = 42,
-    epochs: int = 2,
-    batch_size: int = 16,
-    lr: float = 2e-5,
+    epochs: int = 1,
+    batch_size: int = 64,
+    lr: float = 3e-5,
     margin: float = 0.5,
+    max_seq_length: int = 128,
     heldout_family: str | None = None,
     dry_run: bool = False,
     resume: bool = True,
@@ -81,6 +82,7 @@ def finetune_embedding_model(
             "batch_size": batch_size,
             "lr": lr,
             "margin": margin,
+            "max_seq_length": max_seq_length,
             "heldout_family": heldout_family,
             "dataset_fingerprint": data_fp,
             "protocol_sha256": protocol_sha,
@@ -96,6 +98,7 @@ def finetune_embedding_model(
         "batch_size": batch_size,
         "lr": lr,
         "margin": margin,
+        "max_seq_length": max_seq_length,
         "heldout_family": heldout_family,
         "train_count": len(train_pairs),
         "train_pos": n_pos,
@@ -130,6 +133,7 @@ def finetune_embedding_model(
 
     out_path.mkdir(parents=True, exist_ok=True)
     model = SentenceTransformer(base_model)
+    model.max_seq_length = max_seq_length
     examples = [
         InputExample(texts=[a, b], label=y) for a, b, y in build_contrastive_examples(train_pairs)
     ]

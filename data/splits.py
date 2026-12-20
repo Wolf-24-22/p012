@@ -628,7 +628,8 @@ def run_difficulty_check(
             "for a non-valid smoke check."
         )
 
-    rule = rule_verifier if rule_verifier is not None else RuleBaselineVerifier()
+    rule = rule_verifier if rule_verifier is not None else RuleBaselineVerifier(mode="strict")
+    rule_legacy = RuleBaselineVerifier(mode="legacy")
 
     texts = [t for p in dev_pairs for t in (p.prompt_a, p.prompt_b)]
     vecs = np.asarray(enc.encode(texts), dtype=np.float32)
@@ -671,6 +672,12 @@ def run_difficulty_check(
     rule_fpr = float(np.mean(rule_pred[neg_mask] == 1)) if np.any(neg_mask) else 0.0
     rule_tpr = float(np.mean(rule_pred[pos_mask] == 1)) if np.any(pos_mask) else 0.0
 
+    legacy_probs = np.array([rule_legacy.predict_proba(p.prompt_a, p.prompt_b) for p in dev_pairs])
+    legacy_pred = (legacy_probs >= 0.5).astype(int)
+    legacy_acc = float(np.mean(legacy_pred == y))
+    legacy_fpr = float(np.mean(legacy_pred[neg_mask] == 1)) if np.any(neg_mask) else 0.0
+    legacy_tpr = float(np.mean(legacy_pred[pos_mask] == 1)) if np.any(pos_mask) else 0.0
+
     per_family: dict[str, dict[str, Any]] = {}
     template_trivial_families: list[str] = []
     for fam in sorted({p.family for p in dev_pairs}):
@@ -684,12 +691,14 @@ def run_difficulty_check(
                 "mean_cosine": None,
                 "plain_accept_rate": None,
                 "rule_accuracy": None,
+                "legacy_rule_accuracy": None,
                 "template_trivial": False,
                 "suppressed": True,
                 "suppressed_reason": f"n={len(idx)} < {min_family_n}",
             }
         else:
             f_rule_acc = float(np.mean(rule_pred[idx] == fy))
+            f_legacy_acc = float(np.mean(legacy_pred[idx] == fy))
             is_trivial = f_rule_acc > rule_acc_warn_threshold
             if is_trivial:
                 template_trivial_families.append(fam)
@@ -700,6 +709,7 @@ def run_difficulty_check(
                 "mean_cosine": float(np.mean(sims[idx])),
                 "plain_accept_rate": float(np.mean(sim_pred[idx] == 1)),
                 "rule_accuracy": f_rule_acc,
+                "legacy_rule_accuracy": f_legacy_acc,
                 "template_trivial": is_trivial,
                 "suppressed": False,
                 "suppressed_reason": None,
@@ -753,6 +763,9 @@ def run_difficulty_check(
         "rule_accuracy": rule_acc,
         "rule_fpr": rule_fpr,
         "rule_tpr": rule_tpr,
+        "legacy_rule_accuracy": legacy_acc,
+        "legacy_rule_fpr": legacy_fpr,
+        "legacy_rule_tpr": legacy_tpr,
         "min_family_n": min_family_n,
         "per_family": per_family,
         "template_trivial_families": template_trivial_families,
@@ -858,7 +871,11 @@ def _cli() -> None:
             f"DEV Plain cache: FPR={report['plain_fpr']:.2%}, TPR={report['plain_tpr']:.2%}"
         )
         print(
-            f"DEV Rule baseline: acc={report['rule_accuracy']:.2%}, "
+            f"DEV Rule baseline (legacy): acc={report['legacy_rule_accuracy']:.2%}, "
+            f"FPR={report['legacy_rule_fpr']:.2%}, TPR={report['legacy_rule_tpr']:.2%}"
+        )
+        print(
+            f"DEV Rule baseline (strict): acc={report['rule_accuracy']:.2%}, "
             f"FPR={report['rule_fpr']:.2%}, TPR={report['rule_tpr']:.2%}"
         )
         print(f"DEV Per-family breakdown (rates suppressed when n < {report['min_family_n']}):")
@@ -874,7 +891,8 @@ def _cli() -> None:
                     f"  {fam:22s} n={stats['count']:4d} (pos={stats['n_pos']:3d}, neg={stats['n_neg']:3d}) "
                     f"mean_cos={stats['mean_cosine']:.3f} "
                     f"plain_acc_rate={stats['plain_accept_rate']:.2%} "
-                    f"rule_acc={stats['rule_accuracy']:.2%}{tag}"
+                    f"old_rule={stats['legacy_rule_accuracy']:.2%} "
+                    f"new_rule={stats['rule_accuracy']:.2%}{tag}"
                 )
         print(f"Headline LOFO families (excluding template-trivial): {report['headline_lofo_families']}")
         for w in report["warnings"]:

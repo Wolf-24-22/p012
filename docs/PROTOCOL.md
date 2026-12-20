@@ -1,9 +1,10 @@
-# Pre-Experiment Evaluation Protocol (FROZEN — v3, FREEZE POINT)
+# Pre-Experiment Evaluation Protocol (FROZEN — v4, UPDATED FREEZE POINT)
 
-> **Freeze Rule:** This commit is the **protocol freeze point**. After the first real
-> experiment runs, **no further edits** may be made to this file, to `data/handwritten_pairs.jsonl`
-> (post-audit), or to any threshold-selection rule. Every config snapshot, training manifest,
-> and evaluation JSON records both `git_hash` and `protocol_sha256`.
+> **Freeze Rule:** Because strengthening `rule_verified` changed the computed `template-trivial`
+> family list and headline LOFO family set, this commit is the updated **protocol freeze point**.
+> After the first test run, **no further edits** may be made to this file, to
+> `data/handwritten_pairs.jsonl` (post-audit), or to any threshold-selection rule.
+> Every config snapshot, training manifest, and evaluation JSON records `git_hash` and `protocol_sha256`.
 
 ---
 
@@ -29,10 +30,8 @@ See [LABELING_RULE.md](LABELING_RULE.md) for worked examples.
    - **PAWS (`google-research-datasets/paws`, `labeled_final`, 6,000 raw train rows):** adversarial
      word-swap negatives vs. paraphrases.
    - **Perturbation Families (all 11 families, `target_per_family = 550`):**
-     includes harder variants — implicit/lexical negation (`avoid`, `skip`, `refrain from`, `prevent`,
-     `fail to`), approximate/qualitative/ordinal numeric shifts (`around a dozen` vs `roughly twenty`),
-     lowercase similar-entity swaps (`ibuprofen`/`naproxen`, `copper`/`aluminum`), scope shifts
-     (`only X can Y` vs `X can only Y`), everyday & SI unit mismatches, and rich `eq_unit_conv` pairs.
+     includes implicit/lexical negation, approximate/qualitative/ordinal numeric shifts,
+     lowercase similar-entity swaps, scope shifts, everyday & SI unit mismatches, and `eq_unit_conv`.
 2. **Minimum Scale Guarantees (enforced by `build_scaled_dataset()`):**
    - Overall: `train >= 10,000`, `dev >= 2,000`, `test >= 2,000` (verified: `train=21,068`, `dev=3,774`, `test=3,840`).
    - Per perturbation family (all 11 families): `train >= 200`, `dev >= 50`, `test >= 50`.
@@ -44,16 +43,24 @@ See [LABELING_RULE.md](LABELING_RULE.md) for worked examples.
 
 ---
 
-## 3. DEV-Only Difficulty Check & `"template-trivial"` LOFO Exclusion
+## 3. Strengthened `rule_verified`, DEV-Only Difficulty Check & `"template-trivial"` LOFO Exclusion
 
+- **Strengthened `rule_verified` (`RuleBaselineVerifier(mode="strict")`):**
+  Lowercases both prompts, normalizes spelled-out numbers to canonical digits, preserves all
+  negation cues and quantifiers, strips standard stopwords, and compares **content-word SETS**
+  (order-invariant), rejecting any unmatched content word, number, or negation cue.
 - `data.splits.run_difficulty_check()` runs **strictly on `DEV`** using **5-fold connected-component-grouped
   CV inside DEV**. It **refuses** any split named `"test"`, `"handwritten"`, or `"heldout"`.
-- Any perturbation family whose rule-baseline accuracy exceeds **95%** on DEV (with `n >= 50`) is
-  flagged `"template_trivial": true` and **excluded from the headline D1 LOFO generalization claim**.
+- Any family whose strengthened rule-baseline accuracy exceeds **95%** on DEV (`n >= 50`) is
+  flagged **`"template_trivial": true`** and **excluded from the headline D1 LOFO generalization claim**
+  (all 7 LOFO folds are still trained and reported transparently alongside the headline set).
 - Verified pre-freeze DEV check (`BAAI/bge-small-en-v1.5`, `fp_budget=5%`):
   - Plain cache: `FPR=5.03%`, `TPR=15.73%` (median OOF threshold `0.9942`).
-  - Rule baseline: `acc=52.46%` (`FPR=49.82%`, `TPR=55.53%`).
-  - Template-trivial families: **none (`[]`)** — all 7 non-equivalent families retained in headline LOFO.
+  - Old rule baseline (`legacy`): `acc=54.50%`, `FPR=46.95%`, `TPR=56.47%`.
+  - New rule baseline (`strict`): `acc=61.37%`, `FPR=10.43%`, `TPR=23.38%` (`9.10%` TPR on `qqp_paraphrase`, `61.06%` acc on `paws_adversarial_swap`).
+  - Template-trivial families (`new_rule > 95%` on DEV):
+    `antonym`, `date_time`, `entity_swap`, `eq_word_order`, `negation`, `numeric`, `qqp_hard_negative`, `unit`.
+  - **Updated headline LOFO family (non-trivial under strict content-word sets):** `['quantifier']`.
 
 ---
 
@@ -64,7 +71,7 @@ See [LABELING_RULE.md](LABELING_RULE.md) for worked examples.
   plus a 201-point linear grid over `[min(dev), max(dev) + 1e-6]`.
 - **Feasible budget (`dev FPR <= fp_budget`):** pick max `(TPR, hit_rate, -FPR, threshold)`.
 - **Infeasible budget:** pick the **strictest achievable threshold** (min `FPR`, then max `TPR`,
-  then max `threshold`) and set `budget_infeasible = true`. Applied identically to all 10 systems.
+  then max `threshold`) and set `budget_infeasible = true`. Applied identically to all systems.
 
 ---
 
@@ -76,16 +83,16 @@ See [LABELING_RULE.md](LABELING_RULE.md) for worked examples.
 - **10 named systems:** `no_cache`, `sim_ots`, `sim_ft`, `rule_verified`, `nli_verified`,
   `llm_judge_verified`, `cross_encoder_ots`, `cross_encoder_ft`, `bi_encoder_borderline`,
   `bi_encoder_verify_all`.
-- **3 fixed seeds:** `(42, 1337, 2026)`. Report BOTH `across_seeds_t_interval` and
-  `pooled_pairs_wilson_95` clearly labeled.
+- **3 fixed seeds:** `(42, 1337, 2026)`. Report each seed separately + sample `std`, AND report BOTH
+  `across_seeds_t_interval` and `pooled_pairs_wilson_95` clearly labeled.
 
 ---
 
 ## 6. Blind Human Audit (Post-Freeze)
 
-- Exported **after** this freeze commit via `data.handwritten export-blind --scaled-public`,
-  combining 200 handwritten pairs + **100 QQP/PAWS pairs from the final scaled dataset**
-  (including mined `qqp_hard_negative`), with `label`, `family`, and `source` strictly hidden.
+- Exported **after** the freeze commit via `data.handwritten export-blind --scaled-public`,
+  combining handwritten pairs + **100 QQP/PAWS pairs from the final scaled dataset**
+  with `label`, `family`, and `source` strictly hidden.
 - Two independent annotators label blind using `LABELING_RULE.md` + 10 practice pairs.
 - Raw agreement, Cohen's kappa, and per-source label-noise rates are computed via
   `data.handwritten score-agreement`, disagreements resolved by discussion, and `handwritten_pairs.jsonl`
@@ -96,6 +103,5 @@ See [LABELING_RULE.md](LABELING_RULE.md) for worked examples.
 ## 7. Reproducibility & Resumability Guards
 
 - Real (non-`--dry-run`) runs fail loudly (`UncommittedGitError`) if `git_hash == "uncommitted"`.
-- Every long job (embedding fine-tune, cross-encoder fine-tune, bi-encoder verifier, LOFO folds,
-  ablations, per-seed pair eval) is resumable per `(fold, seed)` keyed by `job_fingerprint` + `protocol_sha256`.
+- Every long job resumes per `(fold, seed)` keyed by `job_fingerprint` + `protocol_sha256`.
 - `eval/run_e2e.py` enforces `GROQ_MODEL_E2E_EVAL != GROQ_MODEL_JUDGE`.

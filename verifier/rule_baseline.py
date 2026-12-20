@@ -1,15 +1,19 @@
-"""Interpretable rule-based guard baseline.
+"""Interpretable rule-based guard baselines (`strict` content-word set vs `legacy`).
 
-Checks whether two prompts agree on:
-  1. Normalized quantities (digits AND spelled-out numbers like "two" -> 2,
-     plus simple SI unit conversions such as "1 km" == "1000 m", "1.5 h" == "90 min").
-  2. Negation polarity (recognizing simple double-negation cancellation such as
-     "not unsafe" -> positive polarity).
-  3. Quantifier / scope tokens ("all", "some", "none", "at least", "at most").
-  4. Capitalized named entities (excluding sentence-initial words).
-
-Designed to be a *strong, honest* baseline that does NOT trivially reject
-every spelled-out number or unit conversion.
+Two modes are exposed so both the original and strengthened guards can be
+compared side-by-side:
+  - `mode="strict"` (default):
+      1. Lowercases both prompts.
+      2. Normalizes spelled-out numbers (`"three"` -> `"3"`) and canonical
+         quantities (`1 km` == `1000 m` when paired with units).
+      3. Preserves ALL negation cues (explicit + implicit) and quantifiers as
+         protected tokens (never stripped as stopwords).
+      4. Strips standard English stopwords and compares **content-word SETS**
+         (order-invariant). Treats ANY unmatched content word, number, unit,
+         or negation cue as a mismatch (`accepted=False`).
+  - `mode="legacy"`:
+      Original heuristic checking only extracted quantities, negation parity,
+      quantifiers, and capitalized proper nouns.
 """
 
 from __future__ import annotations
@@ -34,13 +38,24 @@ _NUMBER_WORDS: dict[str, float] = {
     "ten": 10,
     "eleven": 11,
     "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
     "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
     "twenty": 20,
+    "twenty-four": 24,
     "twenty-five": 25,
     "thirty": 30,
     "forty": 40,
+    "forty-eight": 48,
     "fifty": 50,
     "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
     "hundred": 100,
     "thousand": 1000,
 }
@@ -53,6 +68,12 @@ _UNIT_CANONICAL: dict[str, tuple[str, float]] = {
     "meter": ("length", 1.0),
     "meters": ("length", 1.0),
     "km": ("length", 1000.0),
+    "inch": ("length", 0.0254),
+    "inches": ("length", 0.0254),
+    "foot": ("length", 0.3048),
+    "feet": ("length", 0.3048),
+    "yard": ("length", 0.9144),
+    "yards": ("length", 0.9144),
     "mile": ("length", 1609.34),
     "miles": ("length", 1609.34),
     "mg": ("mass", 0.001),
@@ -60,11 +81,16 @@ _UNIT_CANONICAL: dict[str, tuple[str, float]] = {
     "gram": ("mass", 1.0),
     "grams": ("mass", 1.0),
     "kg": ("mass", 1000.0),
+    "oz": ("mass", 28.3495),
     "lb": ("mass", 453.592),
     "ml": ("volume", 0.001),
     "l": ("volume", 1.0),
     "liter": ("volume", 1.0),
     "liters": ("volume", 1.0),
+    "tsp": ("volume", 0.00492892),
+    "tbsp": ("volume", 0.0147868),
+    "quart": ("volume", 0.946353),
+    "quarts": ("volume", 0.946353),
     "gallon": ("volume", 3.78541),
     "gallons": ("volume", 3.78541),
     "ms": ("time", 0.001),
@@ -79,32 +105,55 @@ _UNIT_CANONICAL: dict[str, tuple[str, float]] = {
     "hr": ("time", 3600.0),
     "hour": ("time", 3600.0),
     "hours": ("time", 3600.0),
+    "byte": ("data", 1.0),
+    "bytes": ("data", 1.0),
     "kb": ("data", 1e3),
     "mb": ("data", 1e6),
     "gb": ("data", 1e9),
-    "byte": ("data", 1.0),
-    "bytes": ("data", 1.0),
     "w": ("power", 1.0),
     "watt": ("power", 1.0),
     "watts": ("power", 1.0),
     "kw": ("power", 1000.0),
 }
 
-_NEG_TOKENS = {"not", "never", "no", "none", "neither", "cannot", "can't", "don't", "doesn't", "won't", "without"}
-_NEG_PREFIXES = ("un", "in", "im", "ir", "non-", "dis")
+_NEG_TOKENS = {
+    "not", "never", "no", "none", "neither", "cannot", "can't", "don't",
+    "doesn't", "didn't", "won't", "wouldn't", "shouldn't", "couldn't",
+    "isn't", "aren't", "wasn't", "weren't", "without", "avoid", "avoiding",
+    "skip", "skipping", "refrain", "refraining", "forbid", "prohibit",
+    "fail", "failing", "stop", "stopping", "prevent", "preventing",
+    "omit", "omitting", "lack", "lacking", "rarely", "seldom", "hardly",
+    "barely", "refuse", "refusing", "reject", "rejecting", "exempt",
+}
 _NEG_PREFIX_ALLOW = {
     "unsafe", "invalid", "unsuitable", "incompatible", "impermissible",
     "uneditable", "unreliable", "unnecessary", "unhelpful", "unacceptable",
     "ineffective", "inconsistent", "non-essential", "unimportant", "unwise",
     "inadvisable", "inappropriate", "imprudent", "unbeneficial", "indispensable",
     "unencrypted", "unmounted", "unfreeze", "unlock", "decompress", "decode",
-    "unmount", "dislike", "disable", "non-binding",
+    "unmount", "dislike", "disable", "non-binding", "unfeasible", "inaccurate",
+    "unstable", "optional",
 }
 
 _QUANTIFIERS = {
     "all", "every", "each", "some", "any", "none", "no", "most",
     "always", "sometimes", "occasionally", "never", "only", "exclusively",
-    "few", "several", "many",
+    "few", "several", "many", "both", "either", "neither",
+}
+
+# Standard English function/stop words — deliberately EXCLUDES negation cues,
+# quantifiers, numbers, and directional/temporal words (e.g. before/after/under/over).
+_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "am", "be", "been", "being",
+    "do", "does", "did", "have", "has", "had", "can", "could", "will", "would",
+    "shall", "should", "may", "might", "must", "to", "of", "in", "on", "at",
+    "by", "for", "from", "with", "as", "into", "about", "that", "this", "these",
+    "those", "it", "its", "they", "them", "their", "we", "our", "you", "your",
+    "i", "me", "my", "he", "she", "his", "her", "and", "or", "but", "if",
+    "when", "where", "how", "what", "which", "who", "whom", "why", "there",
+    "here", "than", "so", "such", "also", "just", "very", "too", "please",
+    "tell", "explain", "describe", "give", "list", "show", "provide", "summarize",
+    "outline", "what's", "how's", "it's", "let", "us", "would", "there's",
 }
 
 _QTY_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*([a-zA-Z]+)?\b")
@@ -160,6 +209,12 @@ def negation_parity(text: str) -> int:
     return count % 2
 
 
+def extract_negation_cues(text: str) -> set[str]:
+    """Extract all explicit, implicit, and morphological negation tokens."""
+    tokens = re.findall(r"[a-zA-Z0-9'-]+", text.lower())
+    return {t for t in tokens if t in _NEG_TOKENS or t in _NEG_PREFIX_ALLOW}
+
+
 def extract_quantifiers(text: str) -> set[str]:
     """Extract normalized quantifier tokens from a prompt."""
     tokens = set(re.findall(r"[a-z]+", text.lower()))
@@ -180,6 +235,42 @@ def extract_entities(text: str) -> set[str]:
     """Extract capitalized proper-noun-like tokens (ignoring common sentence starters)."""
     tokens = re.findall(r"\b[A-Z][a-zA-Z0-9+.-]*\b", text)
     return {t for t in tokens if t not in _ENTITY_STOP and len(t) > 1}
+
+
+def extract_content_tokens(text: str) -> tuple[set[str], set[str], set[str]]:
+    """Lowercase prompt and return `(content_words, normalized_numbers, negation_cues)`.
+
+    Spelled-out numbers (e.g. `"three"`, `"twenty-five"`) are normalized into canonical
+    number strings (`"3"`, `"25"`) inside `normalized_numbers` and excluded from
+    `content_words` so `"3"` vs `"three"` matches cleanly. Stopwords are ignored.
+    """
+    low = text.lower()
+    # Replace multi-word compound number words cleanly first.
+    low = re.sub(r"\bone\s+hundred\b", "100", low)
+    raw_tokens = re.findall(r"[a-z0-9]+(?:['.-][a-z0-9]+)*", low)
+
+    content: set[str] = set()
+    numbers: set[str] = set()
+    neg_cues: set[str] = set()
+
+    for tok in raw_tokens:
+        if tok in _NUMBER_WORDS:
+            val = _NUMBER_WORDS[tok]
+            numbers.add(str(int(val)) if float(val).is_integer() else str(val))
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", tok):
+            val = float(tok)
+            numbers.add(str(int(val)) if val.is_integer() else str(val))
+            continue
+        if tok in _NEG_TOKENS or tok in _NEG_PREFIX_ALLOW:
+            neg_cues.add(tok)
+            content.add(tok)
+            continue
+        if tok in _STOPWORDS:
+            continue
+        content.add(tok)
+
+    return content, numbers, neg_cues
 
 
 def _numbers_match(a: list[float], b: list[float], rel_tol: float = 1e-3) -> bool:
@@ -205,30 +296,60 @@ def _unit_vals_match(
 
 
 class RuleBaselineVerifier:
-    """Deterministic guard checking quantities, units, negation, quantifiers, entities."""
+    """Deterministic linguistic guard (`mode='strict'` content-word sets or `mode='legacy'`)."""
 
-    def explain(self, prompt_a: str, prompt_b: str) -> dict[str, Any]:
-        """Return pass/fail flags for each linguistic check and final probability."""
+    def __init__(self, mode: str = "strict") -> None:
+        if mode not in {"strict", "legacy"}:
+            raise ValueError(f"Unknown RuleBaselineVerifier mode: {mode!r}")
+        self.mode = mode
+
+    def _explain_legacy(self, prompt_a: str, prompt_b: str) -> dict[str, Any]:
         ua, na = extract_quantities(prompt_a)
         ub, nb = extract_quantities(prompt_b)
-        units_ok = _unit_vals_match(ua, ub)
-        nums_ok = _numbers_match(na, nb)
-        neg_ok = negation_parity(prompt_a) == negation_parity(prompt_b)
-        quant_ok = extract_quantifiers(prompt_a) == extract_quantifiers(prompt_b)
-        ent_ok = extract_entities(prompt_a) == extract_entities(prompt_b)
-
         checks = {
-            "units_match": units_ok,
-            "numbers_match": nums_ok,
-            "negation_match": neg_ok,
-            "quantifiers_match": quant_ok,
-            "entities_match": ent_ok,
+            "units_match": _unit_vals_match(ua, ub),
+            "numbers_match": _numbers_match(na, nb),
+            "negation_match": negation_parity(prompt_a) == negation_parity(prompt_b),
+            "quantifiers_match": extract_quantifiers(prompt_a) == extract_quantifiers(prompt_b),
+            "entities_match": extract_entities(prompt_a) == extract_entities(prompt_b),
         }
         all_ok = all(checks.values())
-        # Smooth score so AUROC/AUPRC curves have meaningful ordering while keeping 0.5 boundary crisp.
         passed = sum(1 for v in checks.values() if v)
         score = 0.92 if all_ok else (0.08 + 0.08 * passed)
         return {"probability": float(score), "accepted": all_ok, "checks": checks}
+
+    def _explain_strict(self, prompt_a: str, prompt_b: str) -> dict[str, Any]:
+        ca, na, nega = extract_content_tokens(prompt_a)
+        cb, nb, negb = extract_content_tokens(prompt_b)
+        union_c = ca | cb
+        content_jaccard = (len(ca & cb) / len(union_c)) if union_c else 1.0
+        content_ok = ca == cb
+        numbers_ok = na == nb
+        neg_ok = nega == negb
+        all_ok = content_ok and numbers_ok and neg_ok
+        # Continuous score: 0.95 when exact set+number+negation match, otherwise scaled Jaccard below 0.5.
+        if all_ok:
+            score = 0.95
+        elif not numbers_ok or not neg_ok:
+            score = 0.05 + 0.25 * content_jaccard
+        else:
+            score = 0.10 + 0.35 * content_jaccard
+        return {
+            "probability": float(score),
+            "accepted": all_ok,
+            "checks": {
+                "content_sets_match": content_ok,
+                "numbers_match": numbers_ok,
+                "negation_cues_match": neg_ok,
+                "unmatched_a_minus_b": sorted(ca - cb),
+                "unmatched_b_minus_a": sorted(cb - ca),
+            },
+        }
+
+    def explain(self, prompt_a: str, prompt_b: str) -> dict[str, Any]:
+        if self.mode == "legacy":
+            return self._explain_legacy(prompt_a, prompt_b)
+        return self._explain_strict(prompt_a, prompt_b)
 
     def predict_proba(self, prompt_a: str, prompt_b: str) -> float:
         return float(self.explain(prompt_a, prompt_b)["probability"])
