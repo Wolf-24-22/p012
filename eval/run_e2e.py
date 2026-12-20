@@ -89,11 +89,24 @@ def run_e2e_evaluation(
     records: list[dict[str, Any]] = []
     total_cost = 0.0
 
+    fast_spec = config.models.get("fast")
+    is_fast_gpt_oss = bool(fast_spec and fast_spec.model_id.startswith("openai/gpt-oss-"))
+    empty_answers = 0
+
     for p in eval_pairs:
-        cached_ans = groq.call_model("fast", p.prompt_a, temperature=0.0, max_tokens=200)
+        cached_ans = groq.call_model(
+            "fast",
+            p.prompt_a,
+            temperature=0.0,
+            max_tokens=768 if is_fast_gpt_oss else 320,
+            reasoning_effort="low" if is_fast_gpt_oss else None,
+        )
+        ans_text = str(cached_ans["answer"]).strip()
+        if not ans_text:
+            empty_answers += 1
         judge_prompt = (
             f"NEW PROMPT: {p.prompt_b}\n"
-            f"SERVED ANSWER (reused from cache): {cached_ans['answer']}\n"
+            f"SERVED ANSWER (reused from cache): {ans_text}\n"
             "Does this served answer correctly answer the NEW PROMPT?"
         )
         verdict = groq.call_model(
@@ -101,7 +114,7 @@ def run_e2e_evaluation(
             judge_prompt,
             temperature=0.0,
             system_prompt=E2E_JUDGE_SYSTEM,
-            max_tokens=100,
+            max_tokens=200,
         )
         answer_correct, conf = parse_judge_response(str(verdict["answer"]))
         total_cost += float(cached_ans["cost_usd"]) + float(verdict["cost_usd"])
@@ -112,6 +125,7 @@ def run_e2e_evaluation(
                 "gold_label": p.label,
                 "served_answer_correct": bool(answer_correct),
                 "judge_confidence": float(conf),
+                "generator_empty": not bool(ans_text),
                 "prompt_a": p.prompt_a,
                 "prompt_b": p.prompt_b,
             }
@@ -122,6 +136,7 @@ def run_e2e_evaluation(
     payload = {
         "config_snapshot": cfg_snap,
         "n_evaluated": len(records),
+        "empty_generator_answers": empty_answers,
         "wrong_answer_rate_on_non_equiv": (
             sum(1 for r in neg_recs if not r["served_answer_correct"]) / max(1, len(neg_recs))
         )
