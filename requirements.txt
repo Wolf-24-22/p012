@@ -1,0 +1,25 @@
+# Core scientific & ML stack (Python 3.11; Windows, Linux, macOS, Colab, Kaggle)
+numpy>=1.24,<3.0
+scipy>=1.10
+scikit-learn>=1.3
+pandas>=2.0
+matplotlib>=3.7
+torch>=2.1
+
+# Retrieval, embeddings, transformers & datasets
+sentence-transformers>=2.6
+transformers>=4.40
+datasets>=2.18
+
+# Vector index (optional: falls back cleanly to exact NumPy cosine search)
+faiss-cpu>=1.7.4; platform_system != "Darwin" or platform_machine != "arm64"
+
+# Energy tracking (optional: falls back to documented TDP wall-time estimate)
+codecarbon>=2.3; python_version < "3.13"
+
+# LLM API client, config, demo, notebooks & testing
+requests>=2.31
+python-dotenv>=1.0
+streamlit>=1.32
+nbformat>=5.9
+pytest>=8.0

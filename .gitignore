@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets
+.env
+*.pem
+*.key
+
+# Caches, checkpoints & large artifacts
+results/*.sqlite
+results/*.sqlite-*
+results/*.jsonl
+results/*.json
+results/*.csv
+results/*.png
+results/*.npz
+results/checkpoints/
+results/embeddings/
+!results/.gitkeep
+data/raw/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Ruflo / local agent state
+.claude-flow/
+.swarm/
+
