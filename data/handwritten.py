@@ -322,6 +322,11 @@ def _cli() -> None:
     p_exp.add_argument("--output", default="results/audit_blind_sheet.csv")
     p_exp.add_argument("--sample-size", type=int, default=200)
     p_exp.add_argument("--include-public", action="store_true", help="Add QQP/PAWS audit sample.")
+    p_exp.add_argument(
+        "--scaled-public",
+        action="store_true",
+        help="Draw the 100 QQP/PAWS audit pairs from the final scaled dataset (with mined QQP hard negs).",
+    )
     p_exp.add_argument("--public-sample-size", type=int, default=100)
     p_exp.add_argument("--qqp-path", default=None)
     p_exp.add_argument("--paws-path", default=None)
@@ -338,7 +343,18 @@ def _cli() -> None:
     if args.command == "export-blind":
         pairs = load_handwritten_pairs(args.input)
         pub_pairs: list[PromptPair] = []
-        if args.include_public or args.qqp_path or args.paws_path or args.use_hf:
+        if args.scaled_public:
+            from data.splits import build_scaled_dataset
+
+            all_main, _, _, _ = build_scaled_dataset(
+                qqp_path=args.qqp_path,
+                paws_path=args.paws_path,
+                use_hf=not (args.qqp_path and args.paws_path),
+                mine_qqp_hard_neg=True,
+                seed=args.seed,
+            )
+            pub_pairs = [p for p in all_main if p.source in {"qqp", "paws"}]
+        elif args.include_public or args.qqp_path or args.paws_path or args.use_hf:
             from data.paws_loader import load_paws, load_paws_from_hf
             from data.qqp_loader import load_qqp, load_qqp_from_hf
 

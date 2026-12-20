@@ -98,16 +98,19 @@ def _load_all_datasets(
     use_hf: bool = False,
     hf_max_rows: int = 1000,
     include_perturb: bool = True,
-) -> tuple[list[PromptPair], list[str]]:
+    encoder: Any | None = None,
+) -> tuple[list[PromptPair], list[str], dict[str, Any] | None]:
     """Combine controlled perturbation pairs with optional public benchmark datasets."""
     if scaled:
-        pairs, _, _ = build_scaled_dataset(
+        pairs, _, counts, _ = build_scaled_dataset(
             qqp_path=str(qqp_path) if qqp_path else None,
             paws_path=str(paws_path) if paws_path else None,
             use_hf=use_hf or not (qqp_path and paws_path),
+            encoder=encoder,
+            mine_qqp_hard_neg=encoder is not None,
             seed=seed,
         )
-        return pairs, ["scaled(qqp+paws+perturb)"]
+        return pairs, ["scaled(qqp_hard_neg+paws+perturb)"], counts.get("easy_negatives")
 
     pairs = []
     sources: list[str] = []
@@ -139,7 +142,7 @@ def _load_all_datasets(
 
     if not pairs:
         raise ValueError("No datasets selected. Enable perturb or pass benchmark paths/--use-hf.")
-    return pairs, sources
+    return pairs, sources, None
 
 
 def _eval_decision_system(
@@ -468,7 +471,10 @@ def run_pairs_evaluation(
     )
     protocol_sha = get_protocol_hash()
 
-    base_pairs, sources = _load_all_datasets(
+    load_encoder = None
+    if scaled and not dry_run:
+        load_encoder = HashTfidfEncoder() if offline_smoke else EmbeddingEncoder(cfg.embed_model_ots, batch_size=128)
+    base_pairs, sources, easy_neg_counts = _load_all_datasets(
         seed=seeds[0],
         scaled=scaled,
         qqp_path=qqp_path,
@@ -476,6 +482,7 @@ def run_pairs_evaluation(
         stsb_path=stsb_path,
         use_hf=use_hf,
         hf_max_rows=hf_max_rows,
+        encoder=load_encoder,
     )
     split0 = make_in_distribution_splits(base_pairs, seed=seeds[0])
     split0_counts = split_counts_report(split0)
@@ -1085,6 +1092,23 @@ def run_pairs_evaluation(
     first_systems = per_seed_systems[first_seed]
     systems_agg = _aggregate_across_seeds(per_seed_systems)
 
+    # Flag template-trivial families strictly on DEV (rule accuracy > 95%) and
+    # exclude them from the headline LOFO generalization gap.
+    rb_check = RuleBaselineVerifier()
+    dev_fams_all = sorted({p.family for p in split0.dev})
+    template_trivial_families: list[str] = []
+    for fam in dev_fams_all:
+        f_items = [p for p in split0.dev if p.family == fam]
+        if len(f_items) >= min_family_n:
+            f_acc = float(
+                np.mean([(rb_check.predict_proba(p.prompt_a, p.prompt_b) >= 0.5) == bool(p.label) for p in f_items])
+            )
+            if f_acc > 0.95:
+                template_trivial_families.append(fam)
+    headline_lofo = {
+        fam: m for fam, m in lofo_results.items() if fam not in set(template_trivial_families)
+    }
+
     payload: dict[str, Any] = {
         "run_fingerprint": run_fp,
         "protocol_sha256": protocol_sha,
@@ -1092,6 +1116,7 @@ def run_pairs_evaluation(
         "offline_smoke": offline_smoke,
         "datasets": sources,
         "split_counts": split0_counts,
+        "easy_negatives_counts": easy_neg_counts,
         "min_family_n": min_family_n,
         "seeds": list(seeds),
         "all_named_systems": list(ALL_SYSTEMS),
@@ -1103,9 +1128,16 @@ def run_pairs_evaluation(
         "frontier_gap_by_seed": per_seed_frontier_gaps,
         "mcnemar_vs_bi_encoder": per_seed_mcnemar.get(str(first_seed), {}),
         "mcnemar_by_seed": per_seed_mcnemar,
+        "template_trivial_families": template_trivial_families,
+        "headline_lofo_families": sorted(headline_lofo.keys()),
         "lofo": lofo_results,
         "lofo_by_fold_seed": lofo_by_fold_seed,
         "generalization_gap": compute_generalization_gap(
+            first_systems["bi_encoder_borderline"], headline_lofo
+        )
+        if (headline_lofo and "bi_encoder_borderline" in first_systems)
+        else {},
+        "generalization_gap_all_families": compute_generalization_gap(
             first_systems["bi_encoder_borderline"], lofo_results
         )
         if (lofo_results and "bi_encoder_borderline" in first_systems)

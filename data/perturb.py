@@ -625,3 +625,674 @@ def generate_perturbations_from_corpus(
                 out.append(pert)
                 counts[pert.family] = c + 1
     return out
+
+
+# ---------------------------------------------------------------------------
+# Scaled Harder Perturbation Generator (all 11 families >= 500 unique pairs)
+# Guarantees >= 200 train, >= 50 dev, >= 50 test after 70/15/15 component split.
+# Includes:
+#   - implicit/lexical negation (avoid, skip, refrain from, prevent, lack, ...)
+#   - approximate/qualitative/ordinal numeric edits (a dozen vs roughly twenty)
+#   - lowercase similar-entity swaps (ibuprofen/naproxen, copper/aluminum, ...)
+#   - scope & quantifier shifts (only X can Y vs X can only Y, partially/fully)
+#   - rich SI & everyday unit mismatches AND exact unit conversions
+# ---------------------------------------------------------------------------
+
+_HARD_TOPICS = (
+    "in a small production service",
+    "for a home kitchen setup",
+    "during a routine inspection",
+    "on a coastal research vessel",
+    "inside a hospital lab",
+    "for an introductory university course",
+    "across a regional transit network",
+    "when preparing an annual audit",
+    "for an indoor hydroponic garden",
+    "on a remote weather station",
+    "in a commercial bakery",
+    "for a municipal water plant",
+    "during winter field testing",
+    "inside a university workshop",
+    "for a small retail warehouse",
+    "along a mountain hiking trail",
+    "in a neighborhood dental clinic",
+    "for a community solar microgrid",
+    "during an overnight batch run",
+    "on a long-haul cargo flight",
+)
+
+_HARD_NEG_PATTERNS: list[tuple[str, str]] = [
+    ("Should staff {v} {o} {ctx}?", "Should staff avoid {v_ing} {o} {ctx}?"),
+    ("Why do technicians {v} {o} {ctx}?", "Why do technicians refrain from {v_ing} {o} {ctx}?"),
+    ("Can operators {v} {o} {ctx}?", "Can operators skip {v_ing} {o} {ctx}?"),
+    ("Does the guideline recommend that teams {v} {o} {ctx}?", "Does the guideline forbid teams to {v} {o} {ctx}?"),
+    ("What happens if users {v} {o} {ctx}?", "What happens if users fail to {v} {o} {ctx}?"),
+    ("How should analysts {v} {o} {ctx}?", "How should analysts stop {v_ing} {o} {ctx}?"),
+    ("Is it advisable to {v} {o} {ctx}?", "Is it best to omit {v_ing} {o} {ctx}?"),
+    ("Would engineers {v} {o} {ctx}?", "Would engineers rarely {v} {o} {ctx}?"),
+    ("Should coordinators {v} {o} {ctx}?", "Should coordinators refuse to {v} {o} {ctx}?"),
+    ("Do manuals instruct workers to {v} {o} {ctx}?", "Do manuals prevent workers from {v_ing} {o} {ctx}?"),
+    ("Can supervisors {v} {o} {ctx}?", "Can supervisors not {v} {o} {ctx}?"),
+    ("Is it standard to {v} {o} {ctx}?", "Is it exempt from {v_ing} {o} {ctx}?"),
+]
+_HARD_NEG_VERBS: list[tuple[str, str, str]] = [
+    ("log", "logging", "backup warnings"),
+    ("rinse", "rinsing", "stainless filters"),
+    ("calibrate", "calibrating", "pressure sensors"),
+    ("seal", "sealing", "storage valves"),
+    ("rotate", "rotating", "access credentials"),
+    ("label", "labeling", "chemical flasks"),
+    ("sanitize", "sanitizing", "mixing bowls"),
+    ("throttle", "throttling", "burst requests"),
+    ("archive", "archiving", "old transcripts"),
+    ("inspect", "inspecting", "brake calipers"),
+    ("drain", "draining", "condenser pipes"),
+    ("buffer", "buffering", "sensor readings"),
+    ("vent", "venting", "battery enclosures"),
+    ("encrypt", "encrypting", "telemetry payloads"),
+    ("verify", "verifying", "batch checksums"),
+    ("isolate", "isolating", "faulty relays"),
+    ("trim", "trimming", "dormant branches"),
+    ("record", "recording", "humidity spikes"),
+    ("purge", "purging", "stale entries"),
+    ("preheat", "preheating", "ceramic kilns"),
+    ("dampen", "dampening", "vibration mounts"),
+    ("coat", "coating", "copper contacts"),
+    ("prune", "pruning", "idle snapshots"),
+    ("flush", "flushing", "coolant lines"),
+    ("ground", "grounding", "chassis frames"),
+    ("shield", "shielding", "analog leads"),
+    ("clamp", "clamping", "voltage surges"),
+    ("test", "testing", "failover paths"),
+    ("freeze", "freezing", "reference samples"),
+    ("monitor", "monitoring", "exhaust rates"),
+]
+
+_HARD_NUM_PHRASES: list[tuple[str, str]] = [
+    ("around a dozen", "roughly twenty"),
+    ("a couple of", "about half a dozen"),
+    ("nearly half of", "roughly a third of"),
+    ("twice as many", "three times as many"),
+    ("the first", "the third"),
+    ("under a hundred", "over a hundred"),
+    ("at least a score of", "barely ten"),
+    ("double the", "triple the"),
+    ("a single", "a dual"),
+    ("roughly fifty", "close to eighty"),
+    ("approximately fifteen", "approximately forty"),
+    ("nearly a thousand", "around five hundred"),
+    ("a quarter of", "two thirds of"),
+    ("seven out of ten", "four out of ten"),
+    ("two dozen", "five dozen"),
+    ("a handful of", "several dozen"),
+    ("five percent", "twelve percent"),
+    ("twenty-four", "forty-eight"),
+    ("3", "7"),
+    ("12", "24"),
+]
+_HARD_NUM_ITEMS = (
+    "calibration samples",
+    "weekly inspections",
+    "active subscribers",
+    "backup replicas",
+    "shipping crates",
+    "replacement gaskets",
+    "survey respondents",
+    "training modules",
+    "battery packs",
+    "diagnostic alerts",
+    "ceramic tiles",
+    "water filters",
+    "solar inverters",
+    "patient records",
+    "control valves",
+    "test fixtures",
+    "storage pallets",
+    "sensor probes",
+    "lab notebooks",
+    "spare nozzles",
+    "audit checklists",
+    "safety harnesses",
+    "thermal pads",
+    "relay switches",
+    "draft proposals",
+    "grain sacks",
+    "mesh routers",
+    "copper windings",
+    "soil cores",
+    "archive tapes",
+)
+
+_HARD_DATE_SWAPS: list[tuple[str, str]] = [
+    ("last quarter", "next quarter"),
+    ("early spring", "late autumn"),
+    ("weekdays", "weekends"),
+    ("peak hours", "off-peak hours"),
+    ("monthly", "quarterly"),
+    ("before noon", "after midnight"),
+    ("at dawn", "at dusk"),
+    ("mid-summer", "mid-winter"),
+    ("the previous decade", "the upcoming decade"),
+    ("pre-war", "post-war"),
+    ("2019", "2023"),
+    ("2021", "2025"),
+    ("January", "July"),
+    ("March", "September"),
+    ("Friday evenings", "Tuesday mornings"),
+    ("fiscal Q1", "fiscal Q4"),
+    ("early morning", "late evening"),
+    ("every two weeks", "every two months"),
+    ("overnight", "during midday"),
+    ("the first semester", "the second semester"),
+]
+_HARD_DATE_ITEMS = (
+    "maintenance schedules",
+    "shipping delays",
+    "energy tariffs",
+    "rainfall averages",
+    "staffing requirements",
+    "harvest yields",
+    "passenger demand",
+    "heating costs",
+    "tax reporting rules",
+    "parking restrictions",
+    "migration patterns",
+    "airfare pricing",
+    "humidity readings",
+    "supply lead times",
+    "clinic wait times",
+    "crop irrigation rates",
+    "grid demand peaks",
+    "inventory turnover",
+    "river flow levels",
+    "road closures",
+    "ferry timetables",
+    "pollen counts",
+    "heating oil demand",
+    "hotel occupancy",
+    "fish migration",
+    "daylight length",
+    "wind speeds",
+    "soil moisture",
+    "noise ordinances",
+    "transit delays",
+)
+
+_HARD_UNIT_SWAPS: list[tuple[str, str]] = [
+    ("teaspoons", "tablespoons"),
+    ("cups", "fluid ounces"),
+    ("degrees Fahrenheit", "degrees Celsius"),
+    ("bits per second", "bytes per second"),
+    ("acres", "hectares"),
+    ("calories", "kilojoules"),
+    ("radians", "degrees"),
+    ("micrograms", "milligrams"),
+    ("nautical miles", "statute miles"),
+    ("bar", "psi"),
+    ("inches", "centimeters"),
+    ("milliamps", "amps"),
+    ("kilowatts", "watts"),
+    ("gigabytes", "megabytes"),
+    ("milliliters", "liters"),
+    ("grams", "ounces"),
+    ("milliseconds", "seconds"),
+    ("kilonewtons", "newtons"),
+    ("hertz", "kilohertz"),
+    ("pascals", "kilopascals"),
+]
+_HARD_UNIT_TEMPLATES = (
+    "Estimate the expected output when input is 15 {u} {ctx}.",
+    "Is a safety margin of 25 {u} sufficient {ctx}?",
+    "How do you measure 8 {u} accurately {ctx}?",
+    "What happens if you exceed 40 {u} {ctx}?",
+    "Convert a target threshold of 12 {u} for reporting {ctx}.",
+    "Should the specification cap values at 60 {u} {ctx}?",
+)
+
+_HARD_ENTITY_SWAPS: list[tuple[str, str]] = [
+    ("ibuprofen", "naproxen"),
+    ("insulin", "glucagon"),
+    ("lithium", "sodium"),
+    ("copper", "aluminum"),
+    ("ethanol", "methanol"),
+    ("glucose", "fructose"),
+    ("granite", "marble"),
+    ("mitosis", "meiosis"),
+    ("arteries", "veins"),
+    ("quicksort", "mergesort"),
+    ("basil", "oregano"),
+    ("wheat", "barley"),
+    ("salmon", "trout"),
+    ("cotton", "linen"),
+    ("aspirin", "acetaminophen"),
+    ("amoxicillin", "azithromycin"),
+    ("nitrogen", "argon"),
+    ("quartz", "feldspar"),
+    ("acrylic", "polycarbonate"),
+    ("bronze", "brass"),
+    ("sourdough", "brioche"),
+    ("rosemary", "thyme"),
+    ("cedar", "maple"),
+    ("graphene", "silicone"),
+    ("tibia", "femur"),
+    ("serotonin", "dopamine"),
+    ("heapsort", "radix sort"),
+    ("oats", "rye"),
+    ("tangerine", "grapefruit"),
+    ("titanium", "tungsten"),
+]
+_HARD_ENTITY_TEMPLATES = (
+    "Describe the primary chemical or structural properties of {e} {ctx}.",
+    "What common risks arise when substituting {e} {ctx}?",
+    "How should beginners handle or compare {e} {ctx}?",
+    "Summarize typical practical uses of {e} {ctx}.",
+    "Which handling precautions matter most with {e} {ctx}?",
+    "Explain why experts sometimes prefer {e} {ctx}.",
+)
+
+_HARD_QUANT_SWAPS: list[tuple[str, str]] = [
+    ("only administrators can approve", "administrators can only approve"),
+    ("virtually every", "only a handful of"),
+    ("partially completed", "completely finished"),
+    ("exclusively internal", "primarily external"),
+    ("at least once", "at most once"),
+    ("strictly above", "at or above"),
+    ("both sensors and cameras", "either sensors or cameras"),
+    ("rarely triggers", "frequently triggers"),
+    ("all submitted", "some submitted"),
+    ("none of the", "a few of the"),
+    ("always persists", "occasionally persists"),
+    ("no fewer than three", "no more than three"),
+    ("nearly every", "almost none of the"),
+    ("at most half", "at least half"),
+    ("every second", "only the first"),
+    ("without exception", "with minor exceptions"),
+    ("strictly less than", "greater than or equal to"),
+    ("only under load", "even when idle"),
+    ("the majority of", "a small fraction of"),
+    ("must cover each", "may cover any"),
+]
+_HARD_QUANT_ITEMS = (
+    "compliance records",
+    "inspection steps",
+    "active connections",
+    "queued jobs",
+    "calibration checks",
+    "billing entries",
+    "safety interlocks",
+    "patient charts",
+    "batch transfers",
+    "cooling cycles",
+    "user sessions",
+    "thermal alerts",
+    "sensor channels",
+    "quality gates",
+    "delivery routes",
+    "archive shards",
+    "field reports",
+    "backup manifests",
+    "inventory lots",
+    "access policies",
+    "power relays",
+    "sample vials",
+    "audit logs",
+    "drain valves",
+    "ticket queues",
+    "filter stages",
+    "heating zones",
+    "test suites",
+    "pricing tiers",
+    "shipping labels",
+)
+
+_HARD_ANT_SWAPS: list[tuple[str, str]] = [
+    ("ascending", "descending"),
+    ("tighten", "loosen"),
+    ("accelerate", "decelerate"),
+    ("expand", "shrink"),
+    ("raise", "lower"),
+    ("export", "import"),
+    ("lock", "unlock"),
+    ("soften", "harden"),
+    ("merge", "split"),
+    ("brighten", "darken"),
+    ("absorb", "release"),
+    ("lengthen", "shorten"),
+    ("flatten", "nest"),
+    ("inject", "withdraw"),
+    ("amplify", "attenuate"),
+    ("enable", "disable"),
+    ("compress", "decompress"),
+    ("encode", "decode"),
+    ("freeze", "thaw"),
+    ("mount", "unmount"),
+]
+_HARD_ANT_ITEMS = (
+    "the signal path",
+    "database snapshots",
+    "structural joints",
+    "shipping schedules",
+    "thermal output",
+    "memory buffers",
+    "network queues",
+    "soil acidity",
+    "image exposure",
+    "batch archives",
+    "bread crusts",
+    "metal fasteners",
+    "inventory records",
+    "fluid pressure",
+    "audio sustain",
+    "optical contrast",
+    "market liquidity",
+    "storage volumes",
+    "configuration blocks",
+    "data streams",
+    "turbine speed",
+    "moisture levels",
+    "surface tension",
+    "filter pores",
+    "camera focus",
+    "brake force",
+    "supply inflow",
+    "heat transfer",
+    "wire tension",
+    "clock rate",
+)
+
+_HARD_EQ_NUM_PAIRS: list[tuple[str, str]] = [
+    ("1", "one"), ("2", "two"), ("3", "three"), ("4", "four"), ("5", "five"),
+    ("6", "six"), ("7", "seven"), ("8", "eight"), ("9", "nine"), ("10", "ten"),
+    ("11", "eleven"), ("12", "twelve"), ("15", "fifteen"), ("20", "twenty"),
+    ("25", "twenty-five"), ("30", "thirty"), ("40", "forty"), ("50", "fifty"),
+    ("60", "sixty"), ("100", "one hundred"),
+]
+_HARD_EQ_UNIT_CONVS: list[tuple[str, str]] = [
+    ("1 km", "1000 m"), ("2 km", "2000 m"), ("5 km", "5000 m"), ("0.5 km", "500 m"),
+    ("1.5 km", "1500 m"), ("2 m", "200 cm"), ("1.2 m", "120 cm"), ("30 mm", "3 cm"),
+    ("500 g", "0.5 kg"), ("250 g", "0.25 kg"), ("1.5 kg", "1500 g"), ("2 kg", "2000 g"),
+    ("750 g", "0.75 kg"), ("1 L", "1000 mL"), ("0.5 L", "500 mL"), ("1.5 L", "1500 mL"),
+    ("2 L", "2000 mL"), ("250 mL", "0.25 L"), ("1 hour", "60 minutes"), ("1.5 hours", "90 minutes"),
+    ("2 hours", "120 minutes"), ("0.5 hours", "30 minutes"), ("3 minutes", "180 seconds"),
+    ("2 minutes", "120 seconds"), ("3600 seconds", "1 hour"), ("1.5 kW", "1500 W"),
+    ("2.5 kW", "2500 W"), ("180 C", "356 F"), ("100 C", "212 F"), ("0 C", "32 F"),
+    ("1 tbsp", "3 tsp"), ("2 tbsp", "6 tsp"), ("16 oz", "1 lb"), ("3 feet", "1 yard"),
+    ("1 foot", "12 inches"), ("4 quarts", "1 gallon"), ("2000 mg", "2 g"), ("0.25 hours", "15 minutes"),
+    ("1000 bytes", "1 KB"), ("4000 MB", "4 GB"),
+]
+_HARD_EQ_UNIT_ITEMS = (
+    "of raw material",
+    "for the test run",
+    "in a batch order",
+    "per daily shift",
+    "along the supply line",
+    "during calibration",
+    "before final packaging",
+    "under standard load",
+    "for a single recipe",
+    "inside the vessel",
+    "on the bench rig",
+    "across the pilot site",
+    "for cold storage",
+    "during quality checks",
+    "on each field unit",
+)
+_HARD_EQ_WO_PREFIXES = (
+    "For experienced technicians",
+    "Before shutting down",
+    "During routine maintenance",
+    "Without external tools",
+    "Under high ambient load",
+    "After a clean restart",
+    "For undergraduate students",
+    "In plain language",
+    "When space is limited",
+    "Using standard equipment",
+    "Prior to deployment",
+    "During seasonal shifts",
+    "At lower budgets",
+    "With minimal downtime",
+    "Inside small teams",
+)
+_HARD_EQ_WO_BODIES = (
+    "explain how thermal throttling works",
+    "outline the checklist for valve inspection",
+    "summarize key battery storage habits",
+    "describe proper calibration of flow meters",
+    "list safe handling steps for solvents",
+    "compare ceramic and steel bearing wear",
+    "estimate weekly water filtration demand",
+    "draft a concise incident handoff note",
+    "verify backup archive integrity",
+    "diagnose sudden pressure drops",
+    "plan balanced crop rotation schedules",
+    "adjust ventilation airflow rates",
+    "interpret baseline humidity logs",
+    "prioritize urgent maintenance tickets",
+    "document standard operating procedures",
+    "measure acoustic dampening performance",
+    "calculate expected solar output",
+    "prepare clean reagent dilutions",
+    "review supplier quality metrics",
+    "tune automated retry intervals",
+    "manage peak power distribution",
+    "validate sensor zero-point drift",
+    "schedule filter replacement cycles",
+    "assess cold-chain temperature gaps",
+    "minimize packaging material waste",
+    "coordinate multi-site shift handovers",
+    "track tool wear tolerances",
+    "inspect soldered joint continuity",
+    "audit chemical labeling accuracy",
+    "balance parallel queue workloads",
+    "control sourdough fermentation pace",
+    "evaluate structural load margins",
+    "stabilize analog amplifier gain",
+    "optimize greenhouse light timing",
+    "protect wooden surfaces from dampness",
+    "preserve fresh herb aroma longer",
+    "prevent lime scale buildup",
+    "reduce idle motor vibration",
+    "standardize field measurement logs",
+    "shorten morning startup procedures",
+)
+_HARD_EQ_DN_PAIRS: list[tuple[str, str]] = [
+    ("advisable", "not inadvisable"),
+    ("reliable", "not unreliable"),
+    ("safe", "not unsafe"),
+    ("necessary", "not unnecessary"),
+    ("helpful", "not unhelpful"),
+    ("acceptable", "not unacceptable"),
+    ("effective", "not ineffective"),
+    ("consistent", "not inconsistent"),
+    ("important", "not unimportant"),
+    ("wise", "not unwise"),
+    ("appropriate", "not inappropriate"),
+    ("beneficial", "not unbeneficial"),
+    ("prudent", "not imprudent"),
+    ("reasonable", "not unreasonable"),
+    ("valid", "not invalid"),
+    ("required", "not optional"),
+    ("mandatory", "not exempt"),
+    ("feasible", "not unfeasible"),
+    ("accurate", "not inaccurate"),
+    ("stable", "not unstable"),
+]
+
+
+def _make_pair(
+    pid: str, pa: str, pb: str, label: int, family: str, src_id: str, gen: str
+) -> PromptPair:
+    return PromptPair(
+        pair_id=pid,
+        prompt_a=pa,
+        prompt_b=pb,
+        label=label,
+        source="perturb",
+        family=family,
+        source_question_id=src_id,
+        metadata={"generator": gen},
+    )
+
+
+def generate_scaled_perturbation_pairs(
+    *,
+    target_per_family: int = 550,
+    corpus_pairs: list[PromptPair] | None = None,
+    seed: int = 42,
+) -> list[PromptPair]:
+    """Generate >= `target_per_family` unique component-isolated pairs for ALL 11 families.
+
+    With `target_per_family=550` and a 70/15/15 split, every family achieves
+    roughly ~385 train, ~82 dev, ~82 test (safely exceeding >=200 / >=50 / >=50).
+    """
+    rng = random.Random(seed)
+    by_fam: dict[str, list[PromptPair]] = {
+        fam: []
+        for fam in (
+            "negation", "numeric", "date_time", "unit", "entity_swap", "quantifier", "antonym",
+            "eq_number_word", "eq_unit_conv", "eq_word_order", "eq_double_neg",
+        )
+    }
+
+    # Include compact curated seed bank first (distinct source_question_ids).
+    for p in generate_perturbation_pairs(seed=seed, include_paraphrase_variants=False):
+        by_fam[p.family].append(p)
+
+    # Optionally mix corpus-derived perturbations from QQP/PAWS prompts.
+    if corpus_pairs:
+        for p in generate_perturbations_from_corpus(
+            corpus_pairs, target_per_family=min(200, target_per_family // 2), seed=seed
+        ):
+            by_fam[p.family].append(p)
+
+    # Fill each family to `target_per_family` with diverse harder variants.
+    def _top_up(fam: str, label: int, gen_iter: Any) -> None:
+        idx = 0
+        seen = {(p.prompt_a, p.prompt_b) for p in by_fam[fam]}
+        for pa, pb in gen_iter:
+            if len(by_fam[fam]) >= target_per_family:
+                break
+            if pa == pb or (pa, pb) in seen:
+                continue
+            seen.add((pa, pb))
+            idx += 1
+            sid = f"sc_{fam}_{idx:04d}"
+            by_fam[fam].append(_make_pair(f"p_{sid}", pa, pb, label, fam, sid, "scaled_hard_v2"))
+
+    def _neg_gen():
+        for ctx in _HARD_TOPICS:
+            for v, v_ing, o in _HARD_NEG_VERBS:
+                tmpl_a, tmpl_b = _HARD_NEG_PATTERNS[(len(v) + len(o) + len(ctx)) % len(_HARD_NEG_PATTERNS)]
+                yield (
+                    tmpl_a.format(v=v, v_ing=v_ing, o=o, ctx=ctx),
+                    tmpl_b.format(v=v, v_ing=v_ing, o=o, ctx=ctx),
+                )
+
+    def _num_gen():
+        for ctx in _HARD_TOPICS:
+            for item in _HARD_NUM_ITEMS:
+                na, nb = _HARD_NUM_PHRASES[(len(item) + len(ctx)) % len(_HARD_NUM_PHRASES)]
+                yield (
+                    f"How should we handle {na} {item} {ctx}?",
+                    f"How should we handle {nb} {item} {ctx}?",
+                )
+
+    def _dt_gen():
+        for ctx in _HARD_TOPICS:
+            for item in _HARD_DATE_ITEMS:
+                da, db = _HARD_DATE_SWAPS[(len(item) + len(ctx)) % len(_HARD_DATE_SWAPS)]
+                yield (
+                    f"Summarize typical {item} observed during {da} {ctx}.",
+                    f"Summarize typical {item} observed during {db} {ctx}.",
+                )
+
+    def _unit_gen():
+        for ctx in _HARD_TOPICS:
+            for ua, ub in _HARD_UNIT_SWAPS:
+                for tmpl in _HARD_UNIT_TEMPLATES[:2]:
+                    yield tmpl.format(u=ua, ctx=ctx), tmpl.format(u=ub, ctx=ctx)
+
+    def _ent_gen():
+        for ctx in _HARD_TOPICS:
+            for ea, eb in _HARD_ENTITY_SWAPS:
+                tmpl = _HARD_ENTITY_TEMPLATES[(len(ea) + len(ctx)) % len(_HARD_ENTITY_TEMPLATES)]
+                yield tmpl.format(e=ea, ctx=ctx), tmpl.format(e=eb, ctx=ctx)
+
+    def _quant_gen():
+        for ctx in _HARD_TOPICS:
+            for item in _HARD_QUANT_ITEMS:
+                qa, qb = _HARD_QUANT_SWAPS[(len(item) + len(ctx)) % len(_HARD_QUANT_SWAPS)]
+                yield (
+                    f"Ensure that {qa} {item} are reviewed {ctx}.",
+                    f"Ensure that {qb} {item} are reviewed {ctx}.",
+                )
+
+    def _ant_gen():
+        for ctx in _HARD_TOPICS:
+            for item in _HARD_ANT_ITEMS:
+                aa, ab = _HARD_ANT_SWAPS[(len(item) + len(ctx)) % len(_HARD_ANT_SWAPS)]
+                yield (
+                    f"What is the safest method to {aa} {item} {ctx}?",
+                    f"What is the safest method to {ab} {item} {ctx}?",
+                )
+
+    def _eq_num_gen():
+        for ctx in _HARD_TOPICS:
+            for item in _HARD_NUM_ITEMS:
+                dig, wrd = _HARD_EQ_NUM_PAIRS[(len(item) + len(ctx)) % len(_HARD_EQ_NUM_PAIRS)]
+                yield (
+                    f"Provide {dig} practical guidelines for {item} {ctx}.",
+                    f"Provide {wrd} practical guidelines for {item} {ctx}.",
+                )
+
+    def _eq_unit_gen():
+        templates = (
+            "Estimate the handling requirements for {u} {item} {ctx}.",
+            "How should we store or transport {u} {item} {ctx}?",
+            "What safety margin applies when processing {u} {item} {ctx}?",
+            "Compare the cost of preparing {u} {item} {ctx}.",
+        )
+        for ti, tmpl in enumerate(templates):
+            for ci, ctx in enumerate(_HARD_TOPICS):
+                for ii, item in enumerate(_HARD_EQ_UNIT_ITEMS):
+                    ua, ub = _HARD_EQ_UNIT_CONVS[(ti * 7 + ci * 3 + ii) % len(_HARD_EQ_UNIT_CONVS)]
+                    yield (
+                        tmpl.format(u=ua, item=item, ctx=ctx),
+                        tmpl.format(u=ub, item=item, ctx=ctx),
+                    )
+
+    def _eq_wo_gen():
+        for pref in _HARD_EQ_WO_PREFIXES:
+            for body in _HARD_EQ_WO_BODIES:
+                yield (
+                    f"{pref}, {body}.",
+                    f"{body[0].upper() + body[1:]} {pref[0].lower() + pref[1:]}.",
+                )
+
+    def _eq_dn_gen():
+        for ctx in _HARD_TOPICS:
+            for item in _HARD_ANT_ITEMS:
+                wa, wb = _HARD_EQ_DN_PAIRS[(len(item) + len(ctx)) % len(_HARD_EQ_DN_PAIRS)]
+                yield (
+                    f"Is adjusting {item} {wa} {ctx}?",
+                    f"Is adjusting {item} {wb} {ctx}?",
+                )
+
+    _top_up("negation", 0, _neg_gen())
+    _top_up("numeric", 0, _num_gen())
+    _top_up("date_time", 0, _dt_gen())
+    _top_up("unit", 0, _unit_gen())
+    _top_up("entity_swap", 0, _ent_gen())
+    _top_up("quantifier", 0, _quant_gen())
+    _top_up("antonym", 0, _ant_gen())
+    _top_up("eq_number_word", 1, _eq_num_gen())
+    _top_up("eq_unit_conv", 1, _eq_unit_gen())
+    _top_up("eq_word_order", 1, _eq_wo_gen())
+    _top_up("eq_double_neg", 1, _eq_dn_gen())
+
+    combined: list[PromptPair] = []
+    for fam in sorted(by_fam.keys()):
+        combined.extend(by_fam[fam])
+    rng.shuffle(combined)
+    return combined

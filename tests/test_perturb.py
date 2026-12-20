@@ -23,3 +23,14 @@ def test_perturb_external_prompt_generates_hard_negatives() -> None:
     fams = {p.family for p in out}
     assert {"negation", "numeric", "unit", "quantifier", "antonym"}.issubset(fams)
     assert all(p.source_question_id == "ext_1" for p in out)
+
+
+def test_generate_scaled_perturbation_pairs_hits_target_all_families() -> None:
+    from collections import Counter
+    from data import ALL_PERTURB_FAMILIES
+    from data.perturb import generate_scaled_perturbation_pairs
+
+    scaled = generate_scaled_perturbation_pairs(target_per_family=550, seed=42)
+    counts = Counter(p.family for p in scaled)
+    for fam in ALL_PERTURB_FAMILIES:
+        assert counts[fam] >= 550, f"{fam} only produced {counts[fam]}"
