@@ -372,6 +372,7 @@ def _aggregate_across_seeds(per_seed_systems: dict[int, dict[str, dict[str, Any]
 
 
 def _estimate_dry_run(
+    n_pairs: int,
     split_counts: dict[str, Any],
     cfg_snap: dict[str, Any],
     *,
@@ -381,7 +382,6 @@ def _estimate_dry_run(
     fp_budget: float,
 ) -> dict[str, Any]:
     """Return full system list, split counts, seeds, protocol hash, and cost/time estimate."""
-    n_pairs = int(split_counts["test"]["total"])
     judge_in_tok, judge_out_tok = 160, 35
     judge_cost_per = (judge_in_tok * 0.05 + judge_out_tok * 0.08) / 1_000_000.0
     runs_judge = "llm_judge_verified" in selected_systems
@@ -514,6 +514,7 @@ def run_pairs_evaluation(
 
     if dry_run:
         return _estimate_dry_run(
+            len(preview_test),
             split0_counts,
             cfg_snap,
             selected_systems=selected,
