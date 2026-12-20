@@ -65,7 +65,7 @@ def load_paws_from_hf(split: str = "validation", *, max_rows: int | None = None)
     except ImportError as exc:
         raise ImportError("Install `datasets` (`pip install datasets`) to load PAWS from HF.") from exc
 
-    ds = load_dataset("paws", "labeled_final", split=split)
+    ds = load_dataset("google-research-datasets/paws", "labeled_final", split=split)
     pairs: list[PromptPair] = []
     for idx, row in enumerate(ds):
         if max_rows is not None and len(pairs) >= max_rows:

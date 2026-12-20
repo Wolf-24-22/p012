@@ -111,7 +111,7 @@ def load_stsb_from_hf(
     except ImportError as exc:
         raise ImportError("Install `datasets` (`pip install datasets`) to load STS-B from HF.") from exc
 
-    ds = load_dataset("glue", "stsb", split=split)
+    ds = load_dataset("nyu-mll/glue", "stsb", split=split)
     pairs: list[PromptPair] = []
     for idx, row in enumerate(ds):
         if max_rows is not None and len(pairs) >= max_rows:

@@ -93,7 +93,7 @@ def load_qqp_from_hf(split: str = "train", *, max_rows: int | None = None) -> li
     except ImportError as exc:
         raise ImportError("Install `datasets` (`pip install datasets`) to load QQP from HF.") from exc
 
-    ds = load_dataset("glue", "qqp", split=split)
+    ds = load_dataset("nyu-mll/glue", "qqp", split=split)
     pairs: list[PromptPair] = []
     for idx, row in enumerate(ds):
         if max_rows is not None and len(pairs) >= max_rows:
