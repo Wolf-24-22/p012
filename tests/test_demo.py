@@ -1,8 +1,8 @@
-"""Tests for demo.app (GatewayDemoController without launching Streamlit UI)."""
+"""Tests for demo.app (GatewayDemoController & backend loading without Streamlit UI)."""
 
 from __future__ import annotations
 
-from demo.app import GatewayDemoController
+from demo.app import DEFAULT_PRESETS, GatewayDemoController, load_real_backend
 
 
 def test_demo_controller_side_by_side_comparison() -> None:
@@ -23,3 +23,9 @@ def test_demo_controller_side_by_side_comparison() -> None:
     r4 = ctrl.submit("What is the current stock price of AAPL right now?", advance_seconds=600.0)
     assert r4["verified"]["expired"] is True
     assert r4["verified"]["reason"] == "miss_ttl_expired"
+
+
+def test_demo_presets_and_missing_checkpoint_fallback(tmp_path) -> None:
+    assert len(DEFAULT_PRESETS) == 6
+    probe = load_real_backend(checkpoint_dir=tmp_path / "missing_ckpt")
+    assert probe["loaded"] is False

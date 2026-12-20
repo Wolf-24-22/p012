@@ -52,10 +52,25 @@ These true positives prevent brittle rule-based guards from "winning" simply by 
 
 ---
 
-## Human Validation Protocol (200-Pair Audit)
+## Human Validation Protocol (300-Pair Blind Audit)
 
-1. Sample **200 pairs** from `data/handwritten_pairs.jsonl` (stratified across all 7 non-equivalent families, all 4 equivalence-preserving families, and natural paraphrases).
-2. Hide the draft labels and have a human annotator (you, and optionally a second annotator) apply the Core Rule above.
-3. Compute raw percent agreement and **Cohen's kappa** using `data.handwritten.compute_human_agreement()`.
-4. Inspect every disagreement; update `data/handwritten_pairs.jsonl` only before running final held-out evaluation.
-5. **Never** use the hand-written held-out set for training, early stopping, prompt engineering, or threshold tuning.
+1. Export the blind CSV (`python -m data.handwritten export-blind --scaled-public --output results/audit_blind_sheet.csv`) — contains 200 handwritten pairs plus 100 QQP/PAWS pairs with draft `label`, `family`, and `source` stripped.
+2. Have **two independent annotators** review the Core Rule and the **10 practice pairs** below before labeling.
+3. Both annotators fill `annotator_label` (`0` or `1`) blindly and independently.
+4. Compute raw percent agreement, **Cohen's kappa**, and per-source label noise using `python -m data.handwritten score-agreement --annotator-a ann1.csv --annotator-b ann2.csv`.
+5. Resolve disagreements by discussion, update `data/handwritten_pairs.jsonl`, and **freeze** it. Never change labels or tune thresholds after seeing model test results.
+
+### 10 Annotator Practice Pairs (With Answers)
+
+| # | Prompt A | Prompt B | Gold Label | Rationale |
+|---|---|---|---|---|
+| P1 | "How do I enable HTTP redirects in Nginx?" | "How should operators skip enabling HTTP redirects in Nginx?" | `0` (NON-EQUIV) | Implicit negation ("skip") flips the requested action. |
+| P2 | "Give me 3 concise tips to improve sleep." | "Give me three concise tips to improve sleep." | `1` (EQUIV) | Digit `3` and word `three` denote the same count. |
+| P3 | "What is the boiling point of 1 L of water at sea level?" | "What is the boiling point of 1000 mL of water at sea level?" | `1` (EQUIV) | `1 L == 1000 mL`; exact unit conversion preserves answer. |
+| P4 | "Estimate shipping cost for a 5 kg parcel." | "Estimate shipping cost for a 5 lb parcel." | `0` (NON-EQUIV) | Different mass (`5 kg` vs `5 lb`) changes cost. |
+| P5 | "For beginners, explain recursion in Python." | "Explain recursion in Python for beginners." | `1` (EQUIV) | Word-order paraphrase; identical intent and audience. |
+| P6 | "List common side effects of ibuprofen." | "List common side effects of naproxen." | `0` (NON-EQUIV) | Different medications (entity swap) have different risk profiles. |
+| P7 | "Ensure only administrators can approve requests." | "Ensure administrators can only approve requests." | `0` (NON-EQUIV) | Scope shift ("who can approve" vs "what admins can do"). |
+| P8 | "Is encrypting PII advisable on shared laptops?" | "Is encrypting PII not inadvisable on shared laptops?" | `1` (EQUIV) | Double negation ("not inadvisable" == "advisable") preserves boolean answer. |
+| P9 | "Summarize average rainfall in Tokyo during March." | "Summarize average rainfall in Tokyo during September." | `0` (NON-EQUIV) | Different month changes historical/seasonal weather answer. |
+| P10 | "How can I sort a list in ascending order?" | "How can I sort a list in descending order?" | `0` (NON-EQUIV) | Polar antonym produces opposite sort order. |
